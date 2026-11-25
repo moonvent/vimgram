@@ -1217,7 +1217,7 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
 fn message_list<'a>(app: &'a App, open: &'a OpenChat, selected: Option<usize>) -> Element<'a, Message> {
     let (width, height) = app.viewport();
     let stack = open.stack(width, height);
-    let y = stack.clamp(open.scrolled(&stack) - app.glide);
+    let y = open.drawn_at(&stack);
     let (bottom, shift) = stack.anchor(y);
     // Heights not laid out yet are estimates, too large as a rule: lay out
     // more above than they say fits, to be measured.

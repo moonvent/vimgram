@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Padding, Point, Rectangle, Size, Vector, window};
 
@@ -193,12 +193,42 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Feed<'_, Message>
         Size::new(Length::Fill, Length::Fill)
     }
 
+    /// The message id of each child tree.
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Vec<i64>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(self.ids.iter().map(|&(id, _)| id).collect::<Vec<i64>>())
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.items.iter().map(Tree::new).collect()
     }
 
+    /// Each message keeps its own state (its text laid out, for one) as
+    /// messages come on and go off screen, which moves them in the list.
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.items);
+        let ids: Vec<i64> = self.ids.iter().map(|&(id, _)| id).collect();
+        let old_ids = tree.state.downcast_mut::<Vec<i64>>();
+        if *old_ids == ids {
+            tree.diff_children(&self.items);
+            return;
+        }
+        let mut old: std::collections::HashMap<i64, Tree> =
+            std::mem::replace(old_ids, ids).into_iter().zip(tree.children.drain(..)).collect();
+        tree.children = self
+            .ids
+            .iter()
+            .zip(&self.items)
+            .map(|(&(id, _), item)| match old.remove(&id) {
+                Some(mut child) => {
+                    child.diff(item);
+                    child
+                }
+                None => Tree::new(item),
+            })
+            .collect();
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {

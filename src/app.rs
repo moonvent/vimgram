@@ -505,6 +505,11 @@ pub struct OpenChat {
     pub bottom: usize,
     /// ...with this many pixels of it below the viewport.
     pub shift: f32,
+    /// While the list glides there, where it is drawn: the message at the
+    /// bottom of the screen and the pixels of it below, like `bottom` and
+    /// `shift`. Held by a message, not as pixels off from where it goes, so
+    /// heights measured on the way move nothing on screen.
+    pub drawn: Option<(usize, f32)>,
     /// Heights of messages as laid out (with what separates them from the
     /// one above), by id, at the list width `heights_width`.
     heights: HashMap<i64, f32>,
@@ -565,6 +570,7 @@ impl OpenChat {
             cursor: 0,
             bottom: 0,
             shift: 0.0,
+            drawn: None,
             heights: HashMap::new(),
             heights_width: 0.0,
             loading: false,
@@ -627,6 +633,15 @@ impl OpenChat {
     /// Where the bottom of the screen is in `stack`.
     pub fn scrolled(&self, stack: &Stack) -> f32 {
         stack.position(self.bottom, self.shift)
+    }
+
+    /// Where the bottom of the screen is drawn in `stack`: on the way to
+    /// where it is scrolled while gliding there.
+    pub fn drawn_at(&self, stack: &Stack) -> f32 {
+        match self.drawn {
+            Some((bottom, shift)) => stack.clamp(stack.position(bottom, shift)),
+            None => stack.clamp(self.scrolled(stack)),
+        }
     }
 
     /// Scroll so the bottom of the screen is at `y`.
@@ -692,6 +707,7 @@ impl OpenChat {
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Msg>)) {
         let cursor = self.msgs.get(self.cursor).map(|m| m.id);
         let bottom = self.msgs.get(self.bottom).map(|m| m.id);
+        let drawn = self.drawn.and_then(|(i, shift)| Some((self.msgs.get(i)?.id, shift)));
         f(&mut self.msgs);
         self.msgs.sort_by_key(|m| m.id);
         self.msgs.dedup_by_key(|m| m.id);
@@ -705,8 +721,10 @@ impl OpenChat {
             })
         };
         let (cursor, bottom) = (find(cursor), find(bottom));
+        let drawn = drawn.filter(|_| !self.msgs.is_empty()).map(|(id, shift)| (find(Some(id)), shift));
         self.cursor = cursor;
         self.bottom = bottom;
+        self.drawn = drawn;
     }
 
     fn media(&self, viewer: Viewer) -> Option<&Media> {
@@ -840,9 +858,7 @@ pub struct App {
     focused: bool,
     search_history: History,
     command_history: History,
-    /// Pixels the message list is drawn off from where it is scrolled to,
-    /// shrinking to nothing as it glides there, and the last frame of that.
-    pub glide: f32,
+    /// The last frame of the message list gliding (`OpenChat::drawn`).
     glide_frame: Option<Instant>,
     pub folders: Vec<Folder>,
     pub folder: usize,
@@ -1051,7 +1067,6 @@ impl App {
             focused: true,
             search_history: load_history('/'),
             command_history: load_history(':'),
-            glide: 0.0,
             glide_frame: None,
             folders: tg::folders(tdlib_rs::types::UpdateChatFolders::default()),
             folder: 0,
@@ -1212,7 +1227,7 @@ impl App {
             } else {
                 Subscription::none()
             },
-            if self.glide != 0.0 {
+            if self.gliding() {
                 window::frames().map(Message::Glide)
             } else {
                 Subscription::none()
@@ -2154,11 +2169,7 @@ impl App {
             Message::Glide(now) => {
                 let dt = self.glide_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
                 self.glide_frame = Some(now);
-                self.glide *= (-dt / GLIDE_TIME).exp();
-                if self.glide.abs() < 0.5 {
-                    self.stop_glide();
-                    self.keep_cursor_whole();
-                }
+                self.glide_step((-dt / GLIDE_TIME).exp());
                 Task::none()
             }
             Message::Paste(text) => self.on_paste(text),
@@ -2745,6 +2756,7 @@ impl App {
             return Task::batch([
                 self.view_messages(chat_id, ids),
                 self.load_archived(chat_id, lo, hi),
+                self.near_edges(),
             ]);
         }
         if batch.is_empty() {
@@ -2772,17 +2784,16 @@ impl App {
             open.cursor = open.msgs.len() - 1;
             open.show_at_bottom(open.cursor);
         }
-        let want_more = open.msgs.len() < MIN_HISTORY || open.cursor < PREFETCH;
+        let want_more = open.msgs.len() < MIN_HISTORY;
         self.scroll_messages();
 
-        let mut tasks = vec![
+        Task::batch([
             self.view_messages(chat_id, ids),
             self.load_archived(chat_id, lo, hi),
-        ];
-        if want_more {
-            tasks.push(self.load_history(true));
-        }
-        Task::batch(tasks)
+            // TDLib may answer with a few messages only: more until the
+            // screen is full, and some beyond it.
+            if want_more { self.load_history(true) } else { self.near_edges() },
+        ])
     }
 
     fn refresh_list(&mut self) {
@@ -3214,7 +3225,10 @@ impl App {
         open.show_at_bottom(open.cursor);
         self.stop_glide();
         self.scroll_messages();
-        Task::batch([self.view_visible(), self.load_archived(chat_id, lo, hi)])
+        // TDLib may answer with a few messages around it only (just the
+        // unread ones, say): the rest of the screen is loaded before it
+        // waits for a scroll as empty space.
+        Task::batch([self.view_visible(), self.load_archived(chat_id, lo, hi), self.near_edges()])
     }
 
     fn show_match(&mut self) {
@@ -5694,19 +5708,52 @@ impl App {
         true
     }
 
-    /// Draw the message list `distance` pixels back from where it now is,
-    /// to glide there.
+    /// The message list was just scrolled `distance` pixels: it is drawn
+    /// where it was, to glide there (from where it is drawn, if gliding).
     fn glide_by(&mut self, distance: f32, view: f32) {
-        self.glide += distance;
-        if self.glide.abs() > view * GLIDE_SCREENS {
+        let Some((stack, y)) = self.feed() else {
+            return;
+        };
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if open.drawn.is_none() {
+            open.drawn = Some(stack.anchor(y - distance));
+        }
+        let from = open.drawn_at(&stack);
+        if (stack.clamp(y) - from).abs() < 0.5 || (y - from).abs() > view * GLIDE_SCREENS {
             self.stop_glide();
         } else if self.glide_frame.is_none() {
             self.glide_frame = Some(Instant::now());
         }
     }
 
+    /// A frame of the glide: what is left of the way, `left` of it.
+    fn glide_step(&mut self, left: f32) {
+        let Some((stack, y)) = self.feed() else {
+            return self.stop_glide();
+        };
+        let Some(open) = self.open.as_mut() else {
+            return self.stop_glide();
+        };
+        let to = stack.clamp(y);
+        let at = to + (open.drawn_at(&stack) - to) * left;
+        if (at - to).abs() < 0.5 {
+            self.stop_glide();
+            self.keep_cursor_whole();
+        } else {
+            open.drawn = Some(stack.anchor(at));
+        }
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.drawn.is_some())
+    }
+
     fn stop_glide(&mut self) {
-        self.glide = 0.0;
+        if let Some(open) = self.open.as_mut() {
+            open.drawn = None;
+        }
         self.glide_frame = None;
     }
 
@@ -5722,7 +5769,7 @@ impl App {
             open.heights_width = width;
         }
         open.heights.extend(heights);
-        if self.glide == 0.0 {
+        if !self.gliding() {
             self.keep_cursor_whole();
         }
     }
@@ -5740,6 +5787,7 @@ impl App {
         if !stack.tall(cursor) && !stack.fully_visible(cursor, y) && stack.visible(y).contains(&cursor) {
             let to = stack.reveal(y, cursor, 0, false);
             open.scroll_to(&stack, to);
+            self.glide_by(to - y, stack.view);
         }
     }
 
