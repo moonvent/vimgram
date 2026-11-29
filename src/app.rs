@@ -704,6 +704,12 @@ impl OpenChat {
 
     /// Apply `f` to the message list while keeping the cursor and the
     /// viewport anchored to the same messages.
+    /// Id of the newest message loaded: the last part of an album merged
+    /// under the id of its first.
+    fn newest_id(&self) -> i64 {
+        self.msgs.last().map_or(0, |m| m.members.iter().copied().fold(m.id, i64::max))
+    }
+
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Msg>)) {
         let cursor = self.msgs.get(self.cursor).map(|m| m.id);
         let bottom = self.msgs.get(self.bottom).map(|m| m.id);
@@ -2744,12 +2750,13 @@ impl App {
             return Task::none();
         };
         if newer {
-            // The page includes the message it starts from.
-            if batch.len() <= 1 {
+            // The page includes the message it starts from, and older ones
+            // when there are not enough newer: nothing newer is the end.
+            let lo = open.newest_id();
+            if batch.iter().all(|m| m.id <= lo) {
                 open.at_latest = true;
             }
             let ids: Vec<i64> = batch.iter().map(|m| m.id).collect();
-            let lo = open.msgs.last().map_or(0, |m| m.id);
             let hi = if open.at_latest { i64::MAX } else { ids.iter().copied().max().unwrap_or(lo) };
             open.edit(|msgs| msgs.extend(batch));
             self.scroll_messages();
@@ -3052,9 +3059,10 @@ impl App {
         if open.loading || open.at_latest {
             return Task::none();
         }
-        let Some(from) = open.msgs.last().map(|m| m.id) else {
+        if open.msgs.is_empty() {
             return Task::none();
-        };
+        }
+        let from = open.newest_id();
         open.loading = true;
         let chat_id = open.id;
         Task::perform(tg::history(chat_id, from, -(HISTORY_PAGE - 1), HISTORY_PAGE), move |result| {
