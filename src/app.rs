@@ -79,7 +79,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :attach  :export  :date 01.05.2024  \
-                    gb/:bionic bold word starts  :folder  :theme  :font 20  :autostart  :cleancache  :q";
+                    gb/:bionic bold word starts  :folder  :theme  :font 20  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -845,6 +845,8 @@ pub struct Status {
 
 pub struct App {
     cfg: Config,
+    /// `:restart`: start again once closed.
+    restart: bool,
     pub auth: Auth,
     pub mode: Mode,
     pub focus: Focus,
@@ -1059,6 +1061,7 @@ impl App {
         let archive = Archive::open(config::dirs().data_dir().join("archive.sqlite")).ok();
         let silent_sent = archive.as_ref().and_then(|a| a.silent().ok()).unwrap_or_default();
         let mut app = App {
+            restart: false,
             cfg,
             auth: Auth::Starting,
             mode: Mode::Normal,
@@ -2309,7 +2312,14 @@ impl App {
                 let close = self.save_draft().chain(Task::perform(tg::close(), |()| Message::Exit));
                 Task::batch([window, close])
             }
-            Message::Exit => iced::exit(),
+            Message::Exit => {
+                if self.restart
+                    && let Err(e) = instance::start_again()
+                {
+                    eprintln!("vimgram: cannot start again: {e}");
+                }
+                iced::exit()
+            }
         }
     }
 
@@ -4884,6 +4894,10 @@ impl App {
         match (cmd, arg) {
             ("", _) => {}
             ("q" | "q!" | "qa" | "qa!" | "quit" | "wq" | "x", _) => return self.handle(Message::Quit),
+            ("restart" | "res", _) => {
+                self.restart = true;
+                return self.handle(Message::Quit);
+            }
             ("h" | "help", _) => self.info(HELP),
             ("noh" | "nohl" | "nohlsearch", _) => self.clear_filter(),
             ("posts", arg) => return self.search_posts(arg),

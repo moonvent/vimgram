@@ -132,6 +132,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `:autostart [on\|off]` | start with the session, in the tray (off by default) |
 | `gb`, `:bionic [on\|off]` | bionic reading: the first letters of every word in messages bold and the rest a bit faded, for the eye to skim on; remembered |
 | `:cleancache [days]` | delete cached media unused for that many days (default 7; also done weekly) |
+| `:restart` | close and start again: after a rebuild, the new binary |
 | `:help` | key summary |
 
 Command line: `↑`/`↓` (or `Ctrl-p`/`Ctrl-n`) recall earlier `/` searches and `:` commands

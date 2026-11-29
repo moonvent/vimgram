@@ -88,6 +88,44 @@ mod imp {
         false
     }
 
+    unsafe extern "C" {
+        fn close_range(first: u32, last: u32, flags: i32) -> i32;
+    }
+
+    /// Start vimgram again once this one has ended: from the same path, so
+    /// a binary rebuilt meanwhile is the one that starts. A shell waits for
+    /// this process to be gone (TDLib can't open its database twice, and a
+    /// second start would only show this one's window), at most 15 s.
+    pub fn start_again() -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        let exe = std::env::current_exe()?;
+        // Replaced by a rebuild while running: Linux says "… (deleted)".
+        let exe = match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+            Some(path) => PathBuf::from(path),
+            None => exe,
+        };
+        // Back with its window, even when it started in the tray.
+        let args = std::env::args_os().skip(1).filter(|a| a != "--hidden");
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(r#"i=0; while kill -0 "$0" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec "$@""#)
+            .arg(std::process::id().to_string())
+            .arg(exe)
+            .args(args);
+        // SAFETY: only close_range runs between fork and exec. It keeps
+        // TDLib's open database (td.binlog is not close-on-exec, and its
+        // lock would stop the new TDLib) out of the shell and what it starts.
+        unsafe {
+            command.pre_exec(|| {
+                close_range(3, u32::MAX, 0);
+                Ok(())
+            });
+        }
+        command.spawn().map(drop)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -120,9 +158,14 @@ mod imp {
     pub fn listen() -> impl Stream<Item = ()> {
         futures::stream::empty()
     }
+
+    pub fn start_again() -> std::io::Result<()> {
+        let args = std::env::args_os().skip(1).filter(|a| a != "--hidden");
+        std::process::Command::new(std::env::current_exe()?).args(args).spawn().map(drop)
+    }
 }
 
-pub use imp::{another_runs, listen};
+pub use imp::{another_runs, listen, start_again};
 
 /// Bring the open window to the front. Hyprland ignores a window asking
 /// for focus itself unless `misc:focus_on_activate` is set: ask it directly.
