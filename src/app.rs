@@ -1884,8 +1884,10 @@ impl App {
                         Ok(shared) => playback.movie = shared.take(),
                         Err(e) => {
                             let e = format!("Cannot play video: {e}");
-                            playback.error = Some(e.clone());
-                            self.error(e);
+                            // What the media server answered, if it did not send the file.
+                            let why = tg::media_trouble();
+                            playback.error = Some(why.iter().fold(e.clone(), |e, why| format!("{e}\n{why}")));
+                            self.error(why.iter().fold(e, |e, why| format!("{e}; {why}")));
                         }
                     }
                 }

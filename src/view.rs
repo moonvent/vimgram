@@ -19,7 +19,7 @@ use crate::feed::Feed;
 use crate::fonts::{self, EMOJI};
 use crate::media::Loaded;
 use crate::player::{self, SpeedKind};
-use crate::tg::{ChatKind, Media, Membership, Msg, Presence, Preview, ReactionKind, Sender, Style, Version, fmt_count, fmt_duration, fmt_size};
+use crate::tg::{self, ChatKind, Media, Membership, Msg, Presence, Preview, ReactionKind, Sender, Style, Version, fmt_count, fmt_duration, fmt_size};
 use crate::vim::{Input, Mode};
 
 pub const FOLDER_W: f32 = 76.0;
@@ -1430,6 +1430,15 @@ fn placeholder<'a>(size: Size, label: &'a str, label_size: f32, radius: f32) -> 
         .into()
 }
 
+/// "Loading…", and why it stands still when a Telegram media server
+/// answers with an error.
+fn loading_label(loading: &str) -> String {
+    match tg::media_trouble() {
+        Some(trouble) => format!("{loading}\n{trouble}"),
+        None => loading.to_owned(),
+    }
+}
+
 /// Thumbnail, blurred mini-thumbnail or empty box, plus ▶ and duration.
 fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> Element<'a, Message> {
     let Media::Video { thumb, mini, duration, listened, .. } = media else {
@@ -2083,7 +2092,7 @@ fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
-                None => center(text("Loading…").size(14)).into(),
+                None => center(text(loading_label("Loading…")).size(14)).into(),
             }
         }
         Media::Video { .. } => match app.video.as_ref().and_then(VideoPlayback::video) {
@@ -2105,7 +2114,10 @@ fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
             .spacing(10)
             .into(),
             None => {
-                let label = app.video.as_ref().and_then(|v| v.error.as_deref()).unwrap_or("Loading video…");
+                let label = match app.video.as_ref().and_then(|v| v.error.as_deref()) {
+                    Some(error) => error.to_owned(),
+                    None => loading_label("Loading video…"),
+                };
                 center(text(label).size(14).style(|_: &Theme| text::Style { color: Some(Color::WHITE) })).into()
             }
         },

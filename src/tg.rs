@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
 use iced::futures::{Stream, StreamExt};
@@ -64,8 +64,82 @@ pub async fn start() -> Res<()> {
         redirect_stderr: false,
     };
     let _ = functions::set_log_stream(enums::LogStream::File(stream), client()).await;
+    // Warnings come to `on_log` too: it picks out a media server that does not answer.
+    // SAFETY: `on_log` is a plain function that calls no TDLib methods.
+    unsafe { td_set_log_message_callback(2, Some(on_log)) };
     let level = std::env::var("VIMGRAM_TDLIB_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     functions::set_log_verbosity_level(level, client()).await.map_err(err)
+}
+
+unsafe extern "C" {
+    fn td_set_log_message_callback(
+        max_verbosity_level: i32,
+        callback: Option<unsafe extern "C" fn(verbosity_level: i32, message: *const std::ffi::c_char)>,
+    );
+}
+
+/// A download server of Telegram that answered with an error, from TDLib's log.
+struct MediaTrouble {
+    at: Instant,
+    dc: String,
+    /// "-503 Timeout".
+    error: String,
+    /// TDLib asks again after this long; `None`: it gave up on the file.
+    retry: Option<Duration>,
+}
+
+static MEDIA_TROUBLE: Mutex<Option<MediaTrouble>> = Mutex::new(None);
+
+/// How long a media server error is shown after TDLib last saw it: longer
+/// than its longest pause between retries (32 s).
+const MEDIA_TROUBLE_SHOWN: Duration = Duration::from_secs(45);
+
+unsafe extern "C" fn on_log(_level: i32, message: *const std::ffi::c_char) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: TDLib passes a null-terminated string that lives for the call.
+    let line = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    if let Some(trouble) = parse_media_trouble(&line)
+        && let Ok(mut slot) = MEDIA_TROUBLE.lock()
+    {
+        *slot = Some(trouble);
+    }
+}
+
+/// A download that TDLib puts off (`Delay:`) or gives up (`Failed:`) because
+/// a media server answered with an error:
+/// `Delay: [Query:…] [timeout:8][total_timeout:15] because of [Error : -503 : Timeout] from Session:2:download#0::… to MEDIA DcId{2} …`
+fn parse_media_trouble(line: &str) -> Option<MediaTrouble> {
+    let between = |from: &str, to: &str| -> Option<&str> {
+        let start = line.find(from)? + from.len();
+        let len = line[start..].find(to)?;
+        Some(&line[start..start + len])
+    };
+    let delayed = line.contains("NetQueryDelayer") && line.contains("\tDelay: ");
+    let failed = line.contains("NetQueryDelayer") && line.contains("\tFailed: ");
+    if !(delayed || failed) || !line.contains(":download") {
+        return None;
+    }
+    let error = between("because of [Error : ", "]")?.replace(" : ", " ");
+    let dc = between("DcId{", "}")?.to_owned();
+    let retry = if delayed { Some(Duration::from_secs(between("[timeout:", "]")?.parse().ok()?)) } else { None };
+    Some(MediaTrouble { at: Instant::now(), dc, error, retry })
+}
+
+/// What a Telegram media server last answered instead of a file, while it
+/// is recent: why a download stands still.
+pub fn media_trouble() -> Option<String> {
+    let slot = MEDIA_TROUBLE.lock().ok()?;
+    let trouble = slot.as_ref().filter(|t| t.at.elapsed() < MEDIA_TROUBLE_SHOWN)?;
+    let then = match trouble.retry {
+        Some(retry) => match retry.saturating_sub(trouble.at.elapsed()).as_secs() {
+            0 => "asking again".to_owned(),
+            left => format!("asking again in {left} s"),
+        },
+        None => "TDLib gave up on a file".to_owned(),
+    };
+    Some(format!("Telegram media server DC{}: {}, {then}", trouble.dc, trouble.error))
 }
 
 pub async fn set_parameters(cfg: Config) -> Res<()> {
@@ -2401,5 +2475,31 @@ mod tests {
         assert!(!has_hashtag("#todolist", "#todo"));
         assert!(!has_hashtag("#todo_x", "#todo"));
         assert!(!has_hashtag("todo", "#todo"));
+    }
+}
+
+#[cfg(test)]
+mod media_trouble_tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_download_names_the_server_its_error_and_the_wait() {
+        let line = "[ 2][t 4][1795777606.170713186][NetQueryDelayer.cpp:111][#1][!NetQueryDelayer]\tDelay: [Query:[id:1638401][tl:0xbe5335be]] [timeout:8][total_timeout:15] because of [Error : -503 : Timeout] from Session:2:download#0::Connect::TCP::[149.154.167.151:443] to MEDIA DcId{2} from [192.168.1.10:36268]";
+        let t = parse_media_trouble(line).unwrap();
+        assert_eq!((t.dc.as_str(), t.error.as_str(), t.retry), ("2", "-503 Timeout", Some(Duration::from_secs(8))));
+    }
+
+    #[test]
+    fn a_given_up_download_has_no_retry() {
+        let line = "[ 2][t 4][1795777644.443366050][NetQueryDelayer.cpp:102][#1][!NetQueryDelayer]\tFailed: [Query:[id:1966081][tl:0xbe5335be]] [timeout:32][total_timeout:63] because of [Error : -503 : Timeout] from Session:2:download#1::Connect::TCP::[149.154.167.151:443] to MEDIA DcId{2} from [192.168.1.10:56028]";
+        assert_eq!(parse_media_trouble(line).unwrap().retry, None);
+    }
+
+    #[test]
+    fn other_log_lines_are_not_media_trouble() {
+        let session = "[ 2][t 3][1795777594.286834955][Session.cpp:982][#1][!Session:2:download#1]\tReceive MTProto error -503 : Timeout in session 1176622658365228";
+        let main = "[ 2][t 4][1][NetQueryDelayer.cpp:111][#1][!NetQueryDelayer]\tDelay: [Query:[id:1][tl:0x1]] [timeout:2][total_timeout:3] because of [Error : -503 : Timeout] from Session:2:main::Connect to DcId{2}";
+        assert!(parse_media_trouble(session).is_none());
+        assert!(parse_media_trouble(main).is_none());
     }
 }
