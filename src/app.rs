@@ -1861,8 +1861,13 @@ impl App {
                 Task::none()
             }
             Message::Downloaded { file_id, result } => {
-                // Failed files stay "requested" so they are not retried in a loop.
-                let job = result.ok().and_then(|path| self.media.downloaded(file_id, path));
+                let job = match result {
+                    Ok(path) => self.media.downloaded(file_id, path),
+                    Err(_) => {
+                        self.media.failed(file_id);
+                        None
+                    }
+                };
                 match job {
                     Some(job) => Task::perform(media::decode(job), move |result| {
                         Message::Decoded { file_id, result }
@@ -2594,6 +2599,9 @@ impl App {
                     self.transfers.insert(file.id, Transfer { done, total, upload: false });
                 } else {
                     self.transfers.remove(&file.id);
+                }
+                if file.local.is_downloading_completed {
+                    self.media.arrived(file.id);
                 }
                 if file.local.is_downloading_completed
                     && let Some((chat_id, msg_id)) = self.file_owner.get(&file.id).copied()

@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::io::Read;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -111,10 +111,16 @@ pub struct Job {
 #[derive(Default)]
 pub struct Store {
     loaded: HashMap<i32, Loaded>,
-    /// Files requested from TDLib (in flight, done or failed).
+    /// Files requested from TDLib (in flight or done).
     requested: HashSet<i32>,
     pending: HashMap<i32, (Kind, Size)>,
+    /// Downloads that failed, and when: asked again after `RETRY_FAILED`.
+    failed: HashMap<i32, Instant>,
 }
+
+/// A media server that times out makes TDLib give up on a file and say
+/// "retry after 32".
+const RETRY_FAILED: Duration = Duration::from_secs(32);
 
 impl Store {
     pub fn get(&self, file_id: i32) -> Option<&Loaded> {
@@ -128,13 +134,31 @@ impl Store {
         }
     }
 
-    /// Mark `file_id` as requested; returns false if it already was.
+    /// Mark `file_id` as requested; returns false if it already was, or
+    /// if it failed a short while ago.
     pub fn request(&mut self, file_id: i32, kind: Kind, size: Size) -> bool {
+        if self.failed.get(&file_id).is_some_and(|at| at.elapsed() < RETRY_FAILED) {
+            return false;
+        }
+        self.failed.remove(&file_id);
         let fresh = self.requested.insert(file_id);
         if fresh {
             self.pending.insert(file_id, (kind, size));
         }
         fresh
+    }
+
+    /// The download failed: asked again a while later, not in a loop.
+    pub fn failed(&mut self, file_id: i32) {
+        self.requested.remove(&file_id);
+        self.pending.remove(&file_id);
+        self.failed.insert(file_id, Instant::now());
+    }
+
+    /// TDLib has a file that failed here (downloaded for something else):
+    /// it is asked for again right away, and comes from its cache.
+    pub fn arrived(&mut self, file_id: i32) {
+        self.failed.remove(&file_id);
     }
 
     /// Images are ready right away; everything else needs a decode job.
@@ -406,6 +430,28 @@ fn decode_webm_ffmpeg(path: &str, w: u32, h: u32) -> Result<(Vec<Handle>, f64), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_download_waits_before_it_is_asked_again() {
+        let mut store = Store::default();
+        assert!(store.request(7, Kind::Image, Size::ZERO));
+        assert!(!store.request(7, Kind::Image, Size::ZERO), "in flight");
+        store.failed(7);
+        assert!(!store.request(7, Kind::Image, Size::ZERO), "not in a loop");
+        store.failed.insert(7, Instant::now() - RETRY_FAILED);
+        assert!(store.request(7, Kind::Image, Size::ZERO), "asked again later");
+    }
+
+    #[test]
+    fn a_failed_file_that_tdlib_got_after_all_is_asked_again_at_once() {
+        let mut store = Store::default();
+        store.request(7, Kind::Image, Size::ZERO);
+        store.failed(7);
+        store.arrived(7);
+        assert!(store.request(7, Kind::Image, Size::ZERO));
+        assert!(store.downloaded(7, "/x.jpg".into()).is_none());
+        assert!(store.image(7).is_some());
+    }
 
     /// Decodes every sticker TDLib has cached; run with `--ignored`.
     #[test]
