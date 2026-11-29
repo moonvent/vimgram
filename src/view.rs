@@ -2642,7 +2642,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
         Some(Media::Video { .. }) => {
             let mut keys = vec![
                 ("Space", "pause"),
-                ("h/l", "±5s"),
+                ("h/l", "±1s"),
                 ("H/L", "±30s"),
                 ("[ ]", "speed"),
                 ("=", "1x"),

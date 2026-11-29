@@ -40,7 +40,7 @@ const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 const GLOBAL_DELAY: Duration = Duration::from_millis(350);
 /// Shorter filters only match your chats.
 const GLOBAL_MIN_CHARS: usize = 2;
-const SEEK_SHORT: f64 = 5.0;
+const SEEK_SHORT: f64 = 1.0;
 const SEEK_LONG: f64 = 30.0;
 /// A voice message or music left for something else goes on from this
 /// much earlier, to pick up the thread.

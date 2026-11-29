@@ -178,7 +178,7 @@ impl Movie {
 
     /// Jump to `to`, keeping the speed.
     pub fn seek(&mut self, to: Duration) -> Result<(), String> {
-        self.seek_at(to, self.speed, gst::SeekFlags::empty())
+        self.seek_at(to, self.speed, gst::SeekFlags::ACCURATE)
     }
 
     /// Play at `speed` from where the video is now. Not `Video::set_speed`:

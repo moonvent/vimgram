@@ -117,7 +117,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `m` | mute or unmute the chat (under the cursor in the list, otherwise the open one) |
 | `U` | leave the group or unsubscribe from the channel (asks first); joins one you are not in. Channels you can't post in show these two keys instead of the compose line |
 | `}` / `{`, `:volume 70` | volume up / down by 10% (or set it); one volume for videos, voice messages and music, remembered |
-| `H` / `L` | seek voice message or music −5s / +5s; with the mouse: click on a voice message's waveform, drag the progress of music or of a video |
+| `H` / `L` | seek voice message or music −1s / +1s; with the mouse: click on a voice message's waveform, drag the progress of music or of a video |
 | `Esc`, `Ctrl-[` | normal mode; cancel reply, edit, forward, filter, attachment; with nothing to cancel asks to quit (`y`/`Enter`) |
 | `/` | chat list: filter chats, and search Telegram: your other chats, public channels, groups and users, then the messages of all your chats below them (`Enter` on one opens its chat there); message pane: search messages (`/#tag`: only the messages with that hashtag, like clicking it) |
 | `n` / `N` | next (older) / previous (newer) search match, or pinned message after `gp` |
@@ -159,7 +159,7 @@ next (voice messages also from another chat; round videos while their chat is op
 plays on the same way, track after track, but only into more music. A voice message or track left
 for another one (or for a video, or stopped with ✕) goes on where it was, 5 seconds earlier.
 
-Photo/video viewer: `j`/`k` next/previous, `h`/`l` seek ±5s, `H`/`L` ±30s, `Space` pause,
+Photo/video viewer: `j`/`k` next/previous, `h`/`l` seek ±1s, `H`/`L` ±30s, `Space` pause,
 `[` `]` `=` speed, `↑`/`↓` (or `{` `}`) volume, `m` sound off / on, `Esc` close. Under a video: time played, progress and length.
 `s` switches between full screen and beside the chat (`viewer = "side"` starts there). Beside the
 chat `Tab` (or `Ctrl-h`) gives the keys back to the messages while it plays on, `Tab` or `l` there
