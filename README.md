@@ -227,6 +227,8 @@ build without checking for changes.
   once read, an installer with a Start menu entry, a slimmer GStreamer bundle
 - Linux release builds (TDLib next to the binary, `$ORIGIN` rpath)
 - Custom emoji in reactions and messages
+- Simplify common controls, starting with opening the current chat's profile
+  with a single keypress
 
 ## Releases
 
