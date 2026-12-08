@@ -6,6 +6,7 @@ mod archive;
 mod autostart;
 mod clipboard;
 mod config;
+mod document;
 mod emoji;
 mod export;
 mod feed;

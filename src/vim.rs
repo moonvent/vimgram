@@ -122,6 +122,7 @@ pub enum Action {
     FocusMessages,
     ToggleFocus,
     Open,
+    Document { index: usize, action: crate::document::Action },
     Insert,
     /// Write with the cursor at the start of the message (`I`).
     InsertStart,
@@ -182,6 +183,7 @@ pub enum Action {
     JumpForward,
     /// Emoji panel (`ge`).
     Emoji,
+    Profile,
     /// Back to the voice message playing in another chat (`gv`).
     JumpPlaying,
     /// The first unread message of the topmost unread private chat (`gu`)
@@ -232,6 +234,11 @@ impl Pending {
             (Some('g'), NKey::Char('b')) => Some(Action::Bionic),
             (Some('g'), NKey::Char('x')) => Some(Action::OpenLink(explicit.unwrap_or(1))),
             (Some('g'), NKey::Char('e')) => Some(Action::Emoji),
+            (Some('g'), NKey::Char('i')) => Some(Action::Profile),
+            (Some('g'), NKey::Char(key @ ('o' | 'O'))) => Some(Action::Document {
+                index: count - 1,
+                action: if key == 'o' { crate::document::Action::Open } else { crate::document::Action::Reveal },
+            }),
             (Some('g'), NKey::Char('v')) => Some(Action::JumpPlaying),
             (Some('g'), NKey::Char('u')) => Some(Action::FirstUnread { channel: false }),
             (Some('g'), NKey::Char('k')) => Some(Action::FirstUnread { channel: true }),
@@ -1155,6 +1162,11 @@ mod tests {
         assert_eq!(feed("ddnN"), vec![Action::Delete, Action::SearchNext, Action::SearchPrev]);
         assert_eq!(feed("gagpgP"), vec![Action::Attach, Action::Pinned, Action::PinnedList]);
         assert_eq!(feed("ge"), vec![Action::Emoji]);
+        assert_eq!(feed("gi"), vec![Action::Profile]);
+        assert_eq!(feed("go2gO"), vec![
+            Action::Document { index: 0, action: crate::document::Action::Open },
+            Action::Document { index: 1, action: crate::document::Action::Reveal },
+        ]);
         assert_eq!(feed("gv"), vec![Action::JumpPlaying]);
         assert_eq!(feed("gugk"), vec![Action::FirstUnread { channel: false }, Action::FirstUnread { channel: true }]);
         assert_eq!(feed("rR"), vec![Action::Reply, Action::React]);

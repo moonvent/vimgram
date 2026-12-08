@@ -5,7 +5,7 @@ use chrono::{DateTime, Local};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, canvas, center, column, container, image, mouse_area, progress_bar, rich_text, row, rule, scrollable,
+    Column, Row, canvas, center, column, container, image, keyed_column, mouse_area, progress_bar, rich_text, row, rule, scrollable,
     slider, space, span, stack, text, tooltip,
 };
 use iced::mouse::Interaction;
@@ -82,10 +82,16 @@ const EMOJI_PAD: f32 = 8.0;
 const EMOJI_TABS_H: f32 = 34.0;
 const EMOJI_LINE_H: f32 = 22.0;
 const EMOJI_W: f32 = EMOJI_CELL * emoji::COLS as f32 + 2.0 * EMOJI_PAD + 1.0;
+const SIDEBAR_TABS_H: f32 = 30.0;
 
 /// Grid rows that fit beside the messages and compose box.
 pub fn emoji_rows(app: &App) -> usize {
     let height = chat_body_height(app.size, app.shows_pinned_bar(), app.playing_elsewhere().is_some());
+    let height = height - if app.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
+        SIDEBAR_TABS_H + 1.0
+    } else {
+        0.0
+    };
     (((height - EMOJI_TABS_H - 2.0 * EMOJI_LINE_H - 2.0 * EMOJI_PAD) / EMOJI_CELL).floor() as usize).max(1)
 }
 
@@ -1166,7 +1172,7 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         Some(chat) => avatar_image(app, chat.avatar, chat.id, &chat.title, HEADER_AVATAR),
         None => space::horizontal().width(HEADER_AVATAR).into(),
     };
-    let header = container(
+    let header = container(mouse_area(
         row![
             header_avatar,
             column![
@@ -1179,8 +1185,9 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
             .spacing(1),
         ]
         .spacing(10)
-        .align_y(Alignment::Center),
-    )
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    ).on_press(Message::ToggleProfile).interaction(Interaction::Pointer))
     .height(HEADER_H)
     .width(Length::Fill)
     .padding([0.0, MSG_PAD_X])
@@ -1219,16 +1226,176 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         body = body.push(sticker_suggestions(app, suggestions)).push(rule::horizontal(1));
     }
     let body = body.push(compose(app)).height(Length::Fill);
-    let body: Element<_> = match &app.emoji {
-        Some(picker) => row![body, rule::vertical(1), emoji_panel(app, picker)]
-            .height(Length::Fill)
-            .into(),
+    let body: Element<_> = match chat_sidebar(app, open) {
+        Some(sidebar) => row![body, rule::vertical(1), sidebar].height(Length::Fill).into(),
         None => body.into(),
     };
     pane.push(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Message>> {
+    let profile = app.profile_visible();
+    let panel: Element<'a, Message> = if profile {
+        keyed_column([(open.id, profile_panel(app, open))]).height(Length::Fill).into()
+    } else {
+        let picker = app.emoji.as_ref()?;
+        if picker.react.is_some() {
+            return Some(emoji_panel(app, picker));
+        }
+        emoji_panel(app, picker)
+    };
+
+    let tab = |label, key, selected, message| {
+        let tip = container(text(key).size(12)).padding([4, 8]).style(container::bordered_box);
+        tooltip(
+            mouse_area(
+                container(text(label).size(13).wrapping(Wrapping::None))
+                    .width(Length::Fill)
+                    .height(SIDEBAR_TABS_H)
+                    .center_x(Length::Fill)
+                    .align_y(Alignment::Center)
+                    .style(move |theme| selection_style(theme, selected, true))
+                    .clip(true),
+            )
+            .on_press(message)
+            .interaction(Interaction::Pointer),
+            tip,
+            tooltip::Position::Bottom,
+        )
+    };
+    let mut tabs = row![].spacing(2);
+    if app.can_write_message() {
+        tabs = tabs.push(tab("Emoji", "Alt-e", !profile, Message::ShowEmoji));
+    }
+    tabs = tabs.push(tab("Profile", "Alt-i", profile, Message::ToggleProfile));
+    let width = (emoji_width(app.size, app.side_viewer()) - 1.0).max(0.0);
+    Some(container(column![tabs, rule::horizontal(1), panel])
+        .width(width)
+        .height(Length::Fill)
+        .clip(true)
+        .into())
+}
+
+fn profile_value<'a>(label: &'static str, value: &str) -> Element<'a, Message> {
+    column![
+        text(label).size(12).style(muted_text),
+        emoji_text(value).size(14).wrapping(Wrapping::WordOrGlyph),
+    ]
+    .spacing(2)
+    .into()
+}
+
+fn profile_panel<'a>(app: &'a App, open: &'a OpenChat) -> Element<'a, Message> {
+    let Some(chat) = app.chats.get(&open.id) else {
+        return center(text("Loading profile…").size(13)).into();
+    };
+    let user = app.chat_user(open.id);
+    let title = user.map(|user| user.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&chat.title);
+    let mut name = row![emoji_text(title).size(18).wrapping(Wrapping::WordOrGlyph)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if let Some(id) = user.and_then(tg::User::status_emoji)
+        && let Some(icon) = app.custom_emoji.get(&id).and_then(|sticker| custom_emoji_image(app, sticker))
+    {
+        name = name.push(image(icon).width(REACTION_EMOJI).height(REACTION_EMOJI));
+    }
+    let mut body = column![name].spacing(12);
+    if let Some(username) = app.chat_username(open.id) {
+        body = body.push(profile_value("Username", &format!("@{username}")));
+    }
+    if let Some(phone) = user.map(|user| &user.phone).filter(|phone| !phone.is_empty()) {
+        let number = format!("+{}", phone.trim_start_matches('+'));
+        let tip = container(text(number).size(14)).padding([6, 8]).style(container::bordered_box);
+        let hidden = mouse_area(profile_value("Phone", "••• ••• ••••")).interaction(Interaction::Help);
+        body = body.push(tooltip(hidden, tip, tooltip::Position::FollowCursor));
+    }
+
+    if let Some(user) = user {
+        if user.deleted {
+            body = body.push(profile_value("Status", "Deleted account"));
+        } else if user.bot {
+            body = body.push(profile_value("Status", "Bot"));
+        } else if user.presence == Presence::Online {
+            body = body.push(profile_value("Status", "Online"));
+        } else {
+            let last_seen = match user.presence {
+                Presence::Offline(at) if at > 0 => fmt_datetime(at),
+                Presence::Recently => "Recently".into(),
+                Presence::LastWeek => "Within a week".into(),
+                Presence::LastMonth => "Within a month".into(),
+                _ => "Unavailable".into(),
+            };
+            if matches!(user.presence, Presence::Offline(at) if at > 0) {
+                body = body.push(profile_value("Status", "Offline"));
+            }
+            body = body.push(profile_value("Last seen", &last_seen));
+        }
+    }
+
+    let profile = app.profile.as_ref();
+    match profile.and_then(|profile| profile.details.as_ref()) {
+        Some(Ok(details)) => {
+            if !details.description.trim().is_empty() {
+                body = body.push(profile_value("About", &details.description));
+            }
+            if let Some(hours) = &details.hours
+                && !hours.opening_hours.is_empty()
+            {
+                body = body.push(profile_value("Business hours", &business_hours(hours)));
+            }
+        }
+        Some(Err(_)) => body = body.push(text("Profile details unavailable").size(12).style(muted_text)),
+        None => body = body.push(text("Loading profile…").size(12).style(muted_text)),
+    }
+
+    let history = profile.and_then(|profile| profile.history);
+    let live_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
+    let count = live_count.or(history.and_then(|(count, _)| count));
+    let count_text = count.map(fmt_count).unwrap_or_else(|| {
+        if history.is_none() { "Loading…".into() } else { "Unavailable".into() }
+    });
+    body = body.push(profile_value("Messages", &count_text));
+    let first = history.and_then(|(_, first)| first);
+    let date = match first {
+        Some(first) => fmt_datetime(first),
+        None if count == Some(0) => "No messages".into(),
+        None if history.is_none() => "Loading…".into(),
+        None => "Unavailable".into(),
+    };
+    body = body.push(profile_value("First message", &date));
+
+    scrollable(container(body).padding(10).width(Length::Fill)).height(Length::Fill).into()
+}
+
+fn business_hours(hours: &tdlib_rs::types::BusinessOpeningHours) -> String {
+    const DAY: i32 = 24 * 60;
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let time = |minute| format!("{:02}:{:02}", minute / 60, minute % 60);
+    let mut days: [Vec<(i32, i32)>; 7] = Default::default();
+    for interval in &hours.opening_hours {
+        let mut start = interval.start_minute.clamp(0, 7 * DAY);
+        let end = interval.end_minute.clamp(0, 8 * DAY);
+        while start < end {
+            let day = start / DAY;
+            let limit = end.min((day + 1) * DAY);
+            days[day as usize % 7].push((start % DAY, limit - day * DAY));
+            start = limit;
+        }
+    }
+    let mut lines = Vec::new();
+    if !hours.time_zone_id.is_empty() {
+        lines.push(hours.time_zone_id.clone());
+    }
+    for (name, periods) in DAYS.into_iter().zip(&mut days) {
+        periods.sort_unstable();
+        let periods = periods.iter().map(|&(start, end)| format!("{}-{}", time(start), time(end)))
+            .collect::<Vec<_>>().join(", ");
+        lines.push(format!("{name} {}", if periods.is_empty() { "Closed" } else { &periods }));
+    }
+    lines.join("\n")
 }
 
 /// The messages on screen and a few beyond, placed to the pixel where the
@@ -1828,6 +1995,9 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
         Some(Media::Document { .. }) if m.media.iter().any(|x| app.unsaved(x).is_some()) => keys.push(("Enter", "download")),
         _ => {}
     }
+    if m.media.iter().any(|media| matches!(media, Media::Document { .. })) {
+        keys.extend([("go", "open file"), ("gO", "show in folder")]);
+    }
     if !m.deleted {
         if !channel || m.outgoing {
             keys.push(("r", "reply"));
@@ -2093,20 +2263,22 @@ fn reaction_emoji<'a>(app: &'a App, kind: &'a ReactionKind) -> Element<'a, Messa
         ReactionKind::Custom(id) => app.custom_emoji.get(id),
         _ => None,
     };
-    let loaded = sticker.and_then(|s| app.media.get(s.inline_file()?));
-    let handle = match loaded {
-        Some(Loaded::Image(handle)) => Some(handle),
-        Some(Loaded::Frames(frames)) => Some(frames.at(app.now.saturating_duration_since(app.clock))),
-        _ => None,
-    };
-    if let Some(handle) = handle {
-        return image(handle.clone()).width(REACTION_EMOJI).height(REACTION_EMOJI).into();
+    if let Some(handle) = sticker.and_then(|sticker| custom_emoji_image(app, sticker)) {
+        return image(handle).width(REACTION_EMOJI).height(REACTION_EMOJI).into();
     }
     let label = match sticker {
         Some(Media::Sticker { emoji, .. }) if !emoji.is_empty() => emoji,
         _ => kind.label(),
     };
     text(label).size(14).font(EMOJI).into()
+}
+
+fn custom_emoji_image(app: &App, sticker: &Media) -> Option<iced::widget::image::Handle> {
+    match app.media.get(sticker.inline_file()?)? {
+        Loaded::Image(handle) => Some(handle.clone()),
+        Loaded::Frames(frames) => Some(frames.at(app.now.saturating_duration_since(app.clock)).clone()),
+        _ => None,
+    }
 }
 
 /// Full-screen photo or video, shown instead of the panes.
@@ -2437,7 +2609,7 @@ fn compose(app: &App) -> Element<'_, Message> {
     };
     let editing = caret != Caret::Hidden;
     let writable = app.can_write_message();
-    let width = compose_text_width(app.size, app.emoji.is_some(), app.side_viewer());
+    let width = compose_text_width(app.size, app.right_sidebar(), app.side_viewer());
     let lines = compose_lines(app.input.as_str(), width).clamp(1, MAX_COMPOSE_LINES);
     let content: Element<_> = if app.input.is_empty() && !editing {
         let hint: &[_] = if app.forward.is_some() {

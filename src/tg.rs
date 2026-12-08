@@ -562,6 +562,66 @@ pub async fn message_count(chat_id: i64) -> Res<i32> {
     search(chat_id, String::new()).await.map(|(_, total)| total)
 }
 
+/// Date of the oldest message available from Telegram. TDLib message IDs
+/// start at 1, before the first server message. A negative offset looks
+/// for a message newer than that starting point.
+/// See https://github.com/tdlib/td/issues/195.
+pub async fn first_message_date(chat_id: i64) -> Res<Option<i32>> {
+    let enums::Messages::Messages(page) =
+        functions::get_chat_history(chat_id, 1, -1, 1, false, client()).await.map_err(err)?;
+    Ok(page.messages.into_iter().flatten().map(|message| message.date).min())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProfileTarget {
+    User(i64),
+    BasicGroup(i64),
+    Supergroup(i64),
+}
+
+impl From<&enums::ChatType> for ProfileTarget {
+    fn from(chat: &enums::ChatType) -> Self {
+        match chat {
+            enums::ChatType::Private(chat) => Self::User(chat.user_id),
+            enums::ChatType::Secret(chat) => Self::User(chat.user_id),
+            enums::ChatType::BasicGroup(chat) => Self::BasicGroup(chat.basic_group_id),
+            enums::ChatType::Supergroup(chat) => Self::Supergroup(chat.supergroup_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfileDetails {
+    pub description: String,
+    pub hours: Option<types::BusinessOpeningHours>,
+}
+
+pub async fn profile(target: ProfileTarget) -> Res<ProfileDetails> {
+    let description = match target {
+        ProfileTarget::User(id) => {
+            let enums::UserFullInfo::UserFullInfo(info) = functions::get_user_full_info(id, client()).await.map_err(err)?;
+            let description = info.bio.map(|bio| bio.text)
+                .filter(|bio| !bio.is_empty())
+                .or_else(|| info.bot_info.map(|bot| {
+                    if bot.description.is_empty() { bot.short_description } else { bot.description }
+                }))
+                .unwrap_or_default();
+            return Ok(ProfileDetails { description, hours: info.business_info.and_then(|info| info.opening_hours) });
+        }
+        ProfileTarget::BasicGroup(id) => {
+            let enums::BasicGroupFullInfo::BasicGroupFullInfo(info) =
+                functions::get_basic_group_full_info(id, client()).await.map_err(err)?;
+            info.description
+        }
+        ProfileTarget::Supergroup(id) => {
+            let enums::SupergroupFullInfo::SupergroupFullInfo(info) =
+                functions::get_supergroup_full_info(id, client()).await.map_err(err)?;
+            info.description
+        }
+    };
+    Ok(ProfileDetails { description, hours: None })
+}
+
 /// Last message sent no later than `date` (unix time).
 pub async fn message_at(chat_id: i64, date: i32) -> Res<i64> {
     let enums::Message::Message(msg) = functions::get_chat_message_by_date(chat_id, date, client())
@@ -1212,6 +1272,10 @@ pub fn action_label(action: &enums::ChatAction) -> Option<&'static str> {
 #[derive(Debug, Clone)]
 pub struct User {
     pub name: String,
+    pub username: Option<String>,
+    pub phone: String,
+    pub bot: bool,
+    emoji_status: Option<(i64, i32)>,
     pub presence: Presence,
     pub deleted: bool,
     /// File id of the small profile photo.
@@ -1220,13 +1284,35 @@ pub struct User {
 
 impl From<&types::User> for User {
     fn from(user: &types::User) -> Self {
+        let emoji_status = user.emoji_status.as_ref().map(|status| {
+            let id = match &status.r#type {
+                enums::EmojiStatusType::CustomEmoji(emoji) => emoji.custom_emoji_id,
+                enums::EmojiStatusType::UpgradedGift(gift) => gift.model_custom_emoji_id,
+            };
+            (id, status.expiration_date)
+        });
         User {
             name: format!("{} {}", user.first_name, user.last_name).trim().to_owned(),
+            username: primary_username(user.usernames.as_ref()),
+            phone: user.phone_number.clone(),
+            bot: matches!(user.r#type, enums::UserType::Bot(_)),
+            emoji_status,
             presence: Presence::of(&user.status),
             deleted: matches!(user.r#type, enums::UserType::Deleted),
             avatar: user.profile_photo.as_ref().map(|p| p.small.id),
         }
     }
+}
+
+impl User {
+    pub fn status_emoji(&self) -> Option<i64> {
+        let (id, expires) = self.emoji_status?;
+        (expires == 0 || i64::from(expires) > chrono::Utc::now().timestamp()).then_some(id)
+    }
+}
+
+pub fn primary_username(usernames: Option<&types::Usernames>) -> Option<String> {
+    usernames?.active_usernames.first().cloned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

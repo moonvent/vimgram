@@ -15,7 +15,7 @@ use crate::config::{self, Config};
 use crate::clipboard::{self, Clip};
 use crate::feed::{self, Stack};
 use crate::emoji::{self, Picker, React};
-use crate::{autostart, export, icon, instance, notify, nvim, tray};
+use crate::{autostart, document, export, icon, instance, notify, nvim, tray};
 use crate::media::{self, Kind, Loaded, Shared, Store};
 use crate::player::{self, Audio, Movie, SpeedKind, Speeds};
 use crate::tg::{
@@ -76,8 +76,8 @@ pub const SPOILER_LINK: &str = "spoiler:";
 pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
-                    Enter open/play  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
+                    Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e/Alt-i sidebar tabs  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  :folder  :theme  :font 20  :autostart  :cleancache  :restart  :q";
@@ -188,6 +188,7 @@ pub enum Message {
         file: i32,
         result: Result<PathBuf, String>,
     },
+    DocumentOpened(Result<bool, String>),
     WindowEvent(window::Event),
     WindowOpened,
     WindowClosed(window::Id),
@@ -242,6 +243,10 @@ pub enum Message {
     StopVoice,
     /// Emoji panel: open/close, pick a tab, insert an emoji.
     ToggleEmoji,
+    ShowEmoji,
+    ToggleProfile,
+    ProfileDetails { request: u64, result: Result<tg::ProfileDetails, String> },
+    ProfileHistory { request: u64, count: Option<i32>, first: Option<i32> },
     EmojiTab(usize),
     EmojiPick(String),
     SuggestedStickers { request: u64, public: bool, result: Result<Vec<Media>, String> },
@@ -850,6 +855,11 @@ pub enum Download {
     Saved(PathBuf),
 }
 
+enum SavedFile {
+    Saving(Vec<document::Action>),
+    Saved(PathBuf),
+}
+
 /// A file on its way to or from Telegram, from TDLib's file updates.
 #[derive(Debug, Clone, Copy)]
 struct Transfer {
@@ -904,6 +914,13 @@ pub struct StickerSuggestions {
     emoji: &'static str,
     pub items: Vec<Media>,
     pub selected: Option<usize>,
+}
+
+pub struct ChatProfile {
+    chat_id: i64,
+    request: u64,
+    pub details: Option<Result<tg::ProfileDetails, String>>,
+    pub history: Option<(Option<i32>, Option<i32>)>,
 }
 
 pub struct App {
@@ -1032,7 +1049,7 @@ pub struct App {
     /// Media file id → (chat, message), to archive files once downloaded.
     file_owner: HashMap<i32, (i64, i64)>,
     /// Files downloaded with Enter (or on their way) → where they were saved.
-    saved_files: HashMap<i32, Option<PathBuf>>,
+    saved_files: HashMap<i32, SavedFile>,
     /// Files to send with the next message (pasted or picked).
     pub attachments: Vec<PathBuf>,
     /// A folder was picked (by the user or `folder` in the config).
@@ -1040,6 +1057,10 @@ pub struct App {
     /// The emoji panel, while open.
     pub emoji: Option<Picker>,
     emoji_enabled: bool,
+    profile_open: bool,
+    pub profile: Option<ChatProfile>,
+    profile_request: u64,
+    supergroup_usernames: HashMap<i64, String>,
     pub recent_emoji: Vec<String>,
     pub sticker_suggestions: Option<StickerSuggestions>,
     sticker_request: u64,
@@ -1215,6 +1236,10 @@ impl App {
             folder_chosen: false,
             emoji: None,
             emoji_enabled: true,
+            profile_open: false,
+            profile: None,
+            profile_request: 0,
+            supergroup_usernames: HashMap::new(),
             recent_emoji: emoji::load_recent(),
             sticker_suggestions: None,
             sticker_request: 0,
@@ -1352,10 +1377,29 @@ impl App {
 
     /// Online status of the other side of a private chat.
     pub fn presence(&self, chat_id: i64) -> Option<Presence> {
-        match self.chats.get(&chat_id)?.kind {
-            ChatKind::Private(user_id) => Some(self.users.get(&user_id)?.presence),
-            _ => None,
+        self.chat_user(chat_id).map(|user| user.presence)
+    }
+
+    pub fn chat_user(&self, chat_id: i64) -> Option<&User> {
+        let ChatKind::Private(user_id) = self.chats.get(&chat_id)?.kind else {
+            return None;
+        };
+        self.users.get(&user_id)
+    }
+
+    pub fn chat_username(&self, chat_id: i64) -> Option<&str> {
+        match &self.chats.get(&chat_id)?.source {
+            ChatType::Supergroup(group) => self.supergroup_usernames.get(&group.supergroup_id).map(String::as_str),
+            _ => self.chat_user(chat_id)?.username.as_deref(),
         }
+    }
+
+    pub fn profile_visible(&self) -> bool {
+        self.profile_open && self.auth == Auth::Ready && self.open.is_some() && self.emoji.is_none()
+    }
+
+    pub fn right_sidebar(&self) -> bool {
+        self.emoji.is_some() || self.profile_visible()
     }
 
     /// The open chat's messages placed to the pixel, and where the bottom of
@@ -1656,7 +1700,7 @@ impl App {
             if read_only { &empty } else { &self.input },
             !read_only && view::has_banner(self),
             self.shows_pinned_bar(),
-            self.emoji.is_some(),
+            self.right_sidebar(),
             self.playing_elsewhere().is_some(),
             self.side_viewer(),
             self.sticker_suggestions.as_ref().is_some_and(|s| !s.items.is_empty()),
@@ -1692,12 +1736,13 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.sync_emoji();
+        let profile = self.sync_profile();
         let stickers = self.refresh_sticker_suggestions();
         let read = self.end_preview();
         let follow = self.follow_compose_cursor();
         let draft = self.draft_changed();
         // Whatever changed, make sure what is on screen gets downloaded.
-        Task::batch([task, stickers, read, follow, draft, self.fetch_visible(), self.sync_tray()])
+        Task::batch([task, profile, stickers, read, follow, draft, self.fetch_visible(), self.sync_tray()])
     }
 
     fn suggestion_emoji(&self) -> Option<&'static str> {
@@ -1828,7 +1873,7 @@ impl App {
             return Task::none();
         }
         self.compose_seen = seen;
-        let width = view::compose_text_width(self.size, self.emoji.is_some(), self.side_viewer());
+        let width = view::compose_text_width(self.size, self.right_sidebar(), self.side_viewer());
         let total = view::compose_lines(text, width);
         let shown = total.min(view::MAX_COMPOSE_LINES);
         if total <= shown {
@@ -2159,15 +2204,26 @@ impl App {
                 Task::none()
             }
             Message::FileSaved { file, result } => {
+                let Some(SavedFile::Saving(actions)) = self.saved_files.remove(&file) else {
+                    return Task::none();
+                };
                 match result {
                     Ok(path) => {
                         self.info(format!("Saved to {}", config::tilde(&path)));
-                        self.saved_files.insert(file, Some(path));
+                        self.saved_files.insert(file, SavedFile::Saved(path.clone()));
+                        Task::batch(actions.into_iter().map(|action| Self::open_document(path.clone(), action)))
                     }
                     Err(e) => {
-                        self.saved_files.remove(&file);
                         self.error(format!("Download: {e}"));
+                        Task::none()
                     }
+                }
+            }
+            Message::DocumentOpened(result) => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.info("Opened containing folder"),
+                    Err(e) => self.error(format!("Open file: {e}")),
                 }
                 Task::none()
             }
@@ -2311,12 +2367,35 @@ impl App {
                 Task::none()
             }
             Message::ToggleEmoji => {
-                if self.emoji.is_some() {
+                if self.profile_visible() {
+                    self.show_emoji();
+                    Task::none()
+                } else if self.emoji.is_some() {
                     self.dismiss_emoji();
                     Task::none()
                 } else {
                     self.act(Action::Emoji)
                 }
+            }
+            Message::ShowEmoji => {
+                self.show_emoji();
+                Task::none()
+            }
+            Message::ToggleProfile => {
+                self.toggle_profile();
+                Task::none()
+            }
+            Message::ProfileDetails { request, result } => {
+                if let Some(profile) = self.profile.as_mut().filter(|profile| profile.request == request) {
+                    profile.details = Some(result);
+                }
+                Task::none()
+            }
+            Message::ProfileHistory { request, count, first } => {
+                if let Some(profile) = self.profile.as_mut().filter(|profile| profile.request == request) {
+                    profile.history = Some((count, first));
+                }
+                Task::none()
             }
             Message::EmojiTab(tab) => {
                 if let Some(picker) = self.emoji.as_mut() {
@@ -2670,6 +2749,11 @@ impl App {
                 self.users.insert(u.user.id, User::from(&u.user));
             }
             Update::Supergroup(u) => {
+                if let Some(username) = tg::primary_username(u.supergroup.usernames.as_ref()) {
+                    self.supergroup_usernames.insert(u.supergroup.id, username);
+                } else {
+                    self.supergroup_usernames.remove(&u.supergroup.id);
+                }
                 self.memberships.insert(u.supergroup.id, Membership::of(&u.supergroup.status));
                 self.supergroup_writing.insert(u.supergroup.id, GroupWriting::of(
                     &u.supergroup.status, !u.supergroup.join_to_send_messages, u.supergroup.is_broadcast_group,
@@ -3566,7 +3650,12 @@ impl App {
             .map(|file| (file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR))
             .collect();
 
-        let mut unknown_emoji = Vec::new();
+        let mut emoji_ids = Vec::new();
+        if self.profile_visible()
+            && let Some(id) = self.open.as_ref().and_then(|open| self.chat_user(open.id)).and_then(User::status_emoji)
+        {
+            emoji_ids.push(id);
+        }
         if let Some(open) = &self.open
             && let Some(shown) = self.on_screen()
         {
@@ -3589,23 +3678,27 @@ impl App {
                 if let Some(photo) = msg.preview.as_ref().and_then(|p| p.photo) {
                     wanted.push((photo.id, Kind::Image, Size::ZERO, media::PRIORITY_INLINE));
                 }
-                for r in &msg.reactions {
-                    let ReactionKind::Custom(id) = r.kind else { continue };
-                    match self.custom_emoji.get(&id) {
-                        Some(sticker) => {
-                            if let Some(file) = sticker.inline_file() {
-                                let side = view::REACTION_EMOJI_PX;
-                                wanted.push((file, Kind::of(sticker), Size::new(side, side), media::PRIORITY_INLINE));
-                            }
-                        }
-                        None if !self.custom_emoji_asked.contains(&id) => unknown_emoji.push(id),
-                        None => {}
-                    }
-                }
+                emoji_ids.extend(msg.reactions.iter().filter_map(|reaction| match reaction.kind {
+                    ReactionKind::Custom(id) => Some(id),
+                    _ => None,
+                }));
             }
         }
-        unknown_emoji.sort_unstable();
-        unknown_emoji.dedup();
+        emoji_ids.sort_unstable();
+        emoji_ids.dedup();
+        let mut unknown_emoji = Vec::new();
+        for id in emoji_ids {
+            match self.custom_emoji.get(&id) {
+                Some(sticker) => {
+                    if let Some(file) = sticker.inline_file() {
+                        let side = view::REACTION_EMOJI_PX;
+                        wanted.push((file, Kind::of(sticker), Size::new(side, side), media::PRIORITY_INLINE));
+                    }
+                }
+                None if !self.custom_emoji_asked.contains(&id) => unknown_emoji.push(id),
+                None => {}
+            }
+        }
         if let Some(Media::Photo { full, .. }) = self.viewer_media() {
             wanted.push((full.id, Kind::Image, Size::ZERO, media::PRIORITY_VIEWER));
         }
@@ -4012,7 +4105,7 @@ impl App {
             None => match media {
                 Media::Document { file, name, .. } => {
                     let (file, name) = (*file, name.clone());
-                    self.save_file(file, name)
+                    self.save_file(file, name, None)
                 }
                 _ => Task::none(),
             },
@@ -4020,21 +4113,31 @@ impl App {
     }
 
     /// Download a file of a message and copy it to the downloads directory.
-    fn save_file(&mut self, file: i32, name: String) -> Task<Message> {
-        match self.saved_files.get(&file) {
-            Some(Some(path)) => {
-                self.info(format!("Already saved to {}", config::tilde(path)));
+    fn save_file(&mut self, file: i32, name: String, action: Option<document::Action>) -> Task<Message> {
+        match self.saved_files.get_mut(&file) {
+            Some(SavedFile::Saved(path)) if path.is_file() => {
+                if let Some(action) = action {
+                    return Self::open_document(path.clone(), action);
+                }
+                let path = path.clone();
+                self.info(format!("Already saved to {}", config::tilde(&path)));
                 return Task::none();
             }
-            Some(None) => return Task::none(),
-            None => {}
+            Some(SavedFile::Saving(actions)) => {
+                if let Some(action) = action.filter(|action| !actions.contains(action)) {
+                    actions.push(action);
+                }
+                return Task::none();
+            }
+            _ => {}
         }
-        self.saved_files.insert(file, None);
+        self.saved_files.insert(file, SavedFile::Saving(action.into_iter().collect()));
         Task::perform(
             async move {
                 let path = tg::download(file, media::PRIORITY_VIEWER).await?;
                 tokio::task::spawn_blocking(move || {
-                    save_copy(Path::new(&path), &config::download_dir(), &name).map_err(|e| e.to_string())
+                    document::save(Path::new(&path), &config::download_dir(), &name, action.is_some())
+                        .map_err(|e| e.to_string())
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -4043,11 +4146,32 @@ impl App {
         )
     }
 
+    fn document_action(&mut self, index: usize, action: document::Action) -> Task<Message> {
+        let Some(msg) = self.focused_message().filter(|_| self.focus == Focus::Messages) else {
+            return Task::none();
+        };
+        let target = msg.media.iter().filter_map(|media| match media {
+            Media::Document { file, name, .. } => Some((*file, name.clone())),
+            _ => None,
+        }).nth(index);
+        match target {
+            Some((file, name)) => self.save_file(file, name, Some(action)),
+            None => {
+                self.error("No such file in this message");
+                Task::none()
+            }
+        }
+    }
+
+    fn open_document(path: PathBuf, action: document::Action) -> Task<Message> {
+        Task::perform(document::open(path, action), Message::DocumentOpened)
+    }
+
     /// How far the download of a file asked for with Enter is.
     pub fn file_download(&self, file: i32) -> Option<Download> {
         Some(match self.saved_files.get(&file)? {
-            Some(path) => Download::Saved(path.clone()),
-            None => Download::Saving(
+            SavedFile::Saved(path) => Download::Saved(path.clone()),
+            SavedFile::Saving(_) => Download::Saving(
                 self.transfers.get(&file).filter(|t| t.total > 0).map(|t| t.done as f32 / t.total as f32),
             ),
         })
@@ -4435,6 +4559,21 @@ impl App {
     // ---- keyboard ------------------------------------------------------
 
     fn on_key(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
+        if mods.alt() && self.auth == Auth::Ready && self.confirm.is_none()
+            && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal | Mode::Read)
+        {
+            match normalize(key, physical, mods) {
+                Some(NKey::Alt('e')) => {
+                    self.show_emoji();
+                    return Task::none();
+                }
+                Some(NKey::Alt('i')) => {
+                    self.toggle_profile();
+                    return Task::none();
+                }
+                _ => {}
+            }
+        }
         let emoji_focused = self.emoji.as_ref().is_some_and(|picker| picker.focused);
         if self.mode == Mode::Insert && !emoji_focused && mods.is_empty()
             && let Key::Named(key) = key
@@ -4558,18 +4697,26 @@ impl App {
         }
         self.focus = Focus::Messages;
         self.mode = Mode::Insert;
-        self.emoji_enabled = true;
-        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
-            self.close_emoji();
-        }
-        self.sync_emoji();
+        self.show_emoji();
         if let Some(picker) = &mut self.emoji {
             picker.focused = true;
         }
     }
 
+    fn show_emoji(&mut self) {
+        if !self.can_write_message() {
+            return;
+        }
+        self.profile_open = false;
+        self.emoji_enabled = true;
+        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
+            self.close_emoji();
+        }
+        self.sync_emoji();
+    }
+
     fn sync_emoji(&mut self) {
-        if self.emoji_enabled && self.can_write_message() {
+        if self.emoji_enabled && !self.profile_open && self.can_write_message() {
             if self.emoji.is_none() {
                 self.emoji = Some(Picker::new(&self.recent_emoji));
                 self.scroll_messages();
@@ -4577,6 +4724,57 @@ impl App {
         } else if self.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
             self.close_emoji();
         }
+    }
+
+    fn toggle_profile(&mut self) {
+        if self.open.is_none() || self.auth != Auth::Ready {
+            return;
+        }
+        let show = !self.profile_visible();
+        self.profile_open = show;
+        if show {
+            self.close_emoji();
+        }
+        self.sync_emoji();
+        self.scroll_messages();
+    }
+
+    fn sync_profile(&mut self) -> Task<Message> {
+        let Some(open) = self.open.as_ref().filter(|_| self.profile_open && self.auth == Auth::Ready) else {
+            self.profile = None;
+            return Task::none();
+        };
+        let chat_id = open.id;
+        if self.profile.as_ref().is_some_and(|profile| profile.chat_id == chat_id) {
+            return Task::none();
+        }
+        self.profile = None;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return Task::none();
+        };
+        let target = tg::ProfileTarget::from(&chat.source);
+        self.profile_request = self.profile_request.wrapping_add(1);
+        let request = self.profile_request;
+        self.profile = Some(ChatProfile { chat_id, request, details: None, history: None });
+        let known_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
+        Task::batch([
+            Task::perform(tg::profile(target), move |result| Message::ProfileDetails { request, result }),
+            Task::perform(
+                async move {
+                    let (count, first) = futures::join!(
+                        async {
+                            match known_count {
+                                Some(count) => Some(count),
+                                None => tg::message_count(chat_id).await.ok(),
+                            }
+                        },
+                        tg::first_message_date(chat_id),
+                    );
+                    (count, first.ok().flatten())
+                },
+                move |(count, first)| Message::ProfileHistory { request, count, first },
+            ),
+        ])
     }
 
     fn dismiss_emoji(&mut self) {
@@ -4927,7 +5125,7 @@ impl App {
     /// The compose cursor a screen line up or down; false on the first or
     /// last line.
     fn compose_line(&mut self, down: bool) -> bool {
-        let width = view::compose_text_width(self.size, self.emoji.is_some(), self.side_viewer());
+        let width = view::compose_text_width(self.size, self.right_sidebar(), self.side_viewer());
         match view::compose_line_move(self.input.as_str(), self.input.cursor(), width, down) {
             Some(at) => {
                 self.input.set_cursor(at);
@@ -5544,6 +5742,11 @@ impl App {
             Action::Attach => self.pick_files(),
             Action::Emoji => {
                 self.open_emoji();
+                Task::none()
+            }
+            Action::Document { index, action } => self.document_action(index, action),
+            Action::Profile => {
+                self.toggle_profile();
                 Task::none()
             }
             Action::React => match (self.open.as_ref().map(|o| o.id), self.focused_message().map(|m| m.id)) {
@@ -6398,17 +6601,8 @@ fn open_external(url: &str) -> Result<(), String> {
     };
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|mut child| {
-            // Reap it, or every opened link leaves a zombie behind.
-            std::thread::spawn(move || child.wait());
-        })
-        .map_err(|e| e.to_string())
+    command.arg(url);
+    document::launch(command)
 }
 
 fn clean_cache(days: i32) -> Task<Message> {
@@ -6490,26 +6684,6 @@ fn parse_when(arg: &str, now: chrono::DateTime<chrono::Local>) -> Option<i32> {
     (at > now).then(|| i32::try_from(at.timestamp()).ok()).flatten()
 }
 
-/// Copy a downloaded file into `dir` under the name it was sent with
-/// (only its last part, should it hold a path), never over another file:
-/// `report (1).pdf` then.
-fn save_copy(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let name = Path::new(name).file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), format!(".{ext}")),
-        _ => (name.clone(), String::new()),
-    };
-    let mut dest = dir.join(&name);
-    let mut n = 1;
-    while dest.exists() {
-        dest = dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
-    }
-    std::fs::copy(src, &dest)?;
-    Ok(dest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6536,13 +6710,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let src = std::env::temp_dir().join(format!("vimgram-save-src-{}", std::process::id()));
         std::fs::write(&src, b"pdf").unwrap();
-        let first = save_copy(&src, &dir, "report.pdf").unwrap();
-        let second = save_copy(&src, &dir, "report.pdf").unwrap();
-        let sneaky = save_copy(&src, &dir, "../../etc/notes").unwrap();
+        let first = document::save(&src, &dir, "report.pdf", false).unwrap();
+        let second = document::save(&src, &dir, "report.pdf", false).unwrap();
+        let sneaky = document::save(&src, &dir, "../../etc/notes", false).unwrap();
         assert_eq!(first, dir.join("report.pdf"));
         assert_eq!(second, dir.join("report (1).pdf"));
         assert_eq!(sneaky, dir.join("notes"));
         assert_eq!(std::fs::read(&second).unwrap(), b"pdf");
+        std::fs::write(&first, b"PDF").unwrap();
+        assert_eq!(document::save(&src, &dir, "report.pdf", true).unwrap(), second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"PDF");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&src);
     }
