@@ -645,8 +645,8 @@ pub fn fmt_datetime(unix: i32) -> String {
 }
 
 /// Full date for the hover tooltip: "Thursday, 16 October 2026, 19:42:07".
-fn fmt_full_date(unix: i32) -> String {
-    DateTime::from_timestamp(i64::from(unix), 0)
+fn fmt_full_date(unix: impl Into<i64>) -> String {
+    DateTime::from_timestamp(unix.into(), 0)
         .map(|d| d.with_timezone(&Local).format(&format!("%A, %-d %B %Y, {}", config::hms())).to_string())
         .unwrap_or_default()
 }
@@ -1332,6 +1332,11 @@ fn profile_panel<'a>(app: &'a App, open: &'a OpenChat) -> Element<'a, Message> {
                 body = body.push(profile_value("Status", "Offline"));
             }
             body = body.push(profile_value("Last seen", &last_seen));
+            if user.presence == Presence::Recently
+                && let Some(at) = app.last_online_observation(open.id)
+            {
+                body = body.push(profile_value("Last observed online", &fmt_full_date(at)));
+            }
         }
     }
 

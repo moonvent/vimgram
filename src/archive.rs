@@ -12,7 +12,7 @@
 //! Writes go through a background thread and are batched into one
 //! transaction; reads open their own connection (WAL allows both at once).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,6 +64,7 @@ enum Command {
     Delete { chat_id: i64, ids: Vec<i64>, at: i64 },
     /// A message of ours went without sound.
     Silent { chat_id: i64, id: i64 },
+    OnlineObserved { user_id: i64, at: i64 },
     /// The text of a message changed to `text`, seen at `at`.
     Edit { chat_id: i64, id: i64, text: String, at: i64 },
     /// Keep a downloaded file of a message.
@@ -110,6 +111,10 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
             id INTEGER NOT NULL,
             PRIMARY KEY (chat_id, id)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS last_online (
+            user_id INTEGER PRIMARY KEY,
+            at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS edits (
             chat_id INTEGER NOT NULL,
             id INTEGER NOT NULL,
@@ -168,6 +173,17 @@ impl Archive {
 
     pub fn mark_silent(&self, chat_id: i64, id: i64) {
         let _ = self.writer.send(Command::Silent { chat_id, id });
+    }
+
+    pub fn record_online(&self, user_id: i64, at: i64) {
+        let _ = self.writer.send(Command::OnlineObserved { user_id, at });
+    }
+
+    pub fn last_online(&self) -> Result<HashMap<i64, i64>, String> {
+        let conn = connect(&self.path).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT user_id, at FROM last_online").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     /// (chat, message) of every message we sent without sound (blocking).
@@ -371,6 +387,14 @@ fn apply(tx: &rusqlite::Transaction<'_>, media: &Path, command: Command) -> rusq
             tx.prepare_cached("INSERT OR IGNORE INTO silent (chat_id, id) VALUES (?1, ?2)")?
                 .execute(params![chat_id, id])?;
         }
+        Command::OnlineObserved { user_id, at } => {
+            tx.prepare_cached(
+                "INSERT INTO last_online (user_id, at) VALUES (?1, ?2)
+                 ON CONFLICT (user_id) DO UPDATE SET at = excluded.at
+                 WHERE excluded.at > last_online.at",
+            )?
+            .execute(params![user_id, at])?;
+        }
         Command::Edit { chat_id, id, text, at } => keep_version(tx, chat_id, id, text, at)?,
         Command::Delete { chat_id, ids, at } => {
             let mut stmt = tx.prepare_cached(
@@ -491,6 +515,24 @@ mod tests {
         archive.mark_silent(2, 11);
         archive.flush();
         assert_eq!(archive.silent().unwrap(), HashSet::from([(1, 10), (2, 11)]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keeps_only_the_latest_online_observation_after_reopening() {
+        let path = std::env::temp_dir().join(format!("vimgram-online-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let archive = Archive::open(path.clone()).unwrap();
+        archive.record_online(10, 100);
+        archive.record_online(10, 120);
+        archive.record_online(10, 110);
+        archive.record_online(11, 130);
+        archive.flush();
+        drop(archive);
+
+        let reopened = Archive::open(path.clone()).unwrap();
+        assert_eq!(reopened.last_online().unwrap(), HashMap::from([(10, 120), (11, 130)]));
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
     }
 

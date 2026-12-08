@@ -7,7 +7,7 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::scrollable::RelativeOffset;
 use iced::{Size, Subscription, Task, Theme, window};
-use tdlib_rs::enums::{AuthorizationState, ChatMemberStatus, ChatType, Update};
+use tdlib_rs::enums::{AuthorizationState, ChatMemberStatus, ChatType, Update, UserStatus};
 use tdlib_rs::types::{ChatNotificationSettings, ChatPermissions, ChatPhotoInfo, ChatPosition};
 
 use crate::archive::{Archive, Record};
@@ -923,6 +923,45 @@ pub struct ChatProfile {
     pub history: Option<(Option<i32>, Option<i32>)>,
 }
 
+struct OnlineObservation {
+    at: i64,
+    was_recently: bool,
+}
+
+#[derive(Default)]
+struct RecentOnline {
+    active: HashMap<i64, OnlineObservation>,
+    last: HashMap<i64, i64>,
+}
+
+impl RecentOnline {
+    /// Keep a sample if Telegram reports Recently before or after this online session.
+    fn observe(&mut self, user_id: i64, before: Option<Presence>, status: &UserStatus, now: i64) -> Option<i64> {
+        let at = match status {
+            UserStatus::Online(online) if i64::from(online.expires) <= now => return None,
+            UserStatus::Online(_) => {
+                let observation = self.active.entry(user_id).or_insert(OnlineObservation {
+                    at: now,
+                    was_recently: before == Some(Presence::Recently),
+                });
+                observation.at = observation.at.max(now);
+                observation.was_recently.then_some(observation.at)
+            }
+            UserStatus::Recently(_) => self.active.remove(&user_id).map(|observation| observation.at),
+            _ => {
+                self.active.remove(&user_id);
+                None
+            }
+        }?;
+        let last = self.last.entry(user_id).or_default();
+        if at <= *last {
+            return None;
+        }
+        *last = at;
+        Some(at)
+    }
+}
+
 pub struct App {
     cfg: Config,
     /// `:restart`: start again once closed.
@@ -932,6 +971,7 @@ pub struct App {
     pub focus: Focus,
     pub chats: HashMap<i64, Chat>,
     pub users: HashMap<i64, User>,
+    recent_online: RecentOnline,
     /// Who is typing or recording something, per chat; TDLib cancels
     /// each action itself when it times out.
     pub actions: HashMap<i64, Vec<(Sender, &'static str)>>,
@@ -1150,6 +1190,7 @@ impl App {
         clipboard::clean_old_pastes();
         let archive = Archive::open(config::dirs().data_dir().join("archive.sqlite")).ok();
         let silent_sent = archive.as_ref().and_then(|a| a.silent().ok()).unwrap_or_default();
+        let last_online = archive.as_ref().and_then(|a| a.last_online().ok()).unwrap_or_default();
         let mut app = App {
             restart: false,
             cfg,
@@ -1158,6 +1199,7 @@ impl App {
             focus: Focus::Chats,
             chats: HashMap::new(),
             users: HashMap::new(),
+            recent_online: RecentOnline { last: last_online, ..RecentOnline::default() },
             actions: HashMap::new(),
             memberships: HashMap::new(),
             basic_group_writing: HashMap::new(),
@@ -1378,6 +1420,13 @@ impl App {
     /// Online status of the other side of a private chat.
     pub fn presence(&self, chat_id: i64) -> Option<Presence> {
         self.chat_user(chat_id).map(|user| user.presence)
+    }
+
+    pub fn last_online_observation(&self, chat_id: i64) -> Option<i64> {
+        let ChatKind::Private(user_id) = self.chats.get(&chat_id)?.kind else {
+            return None;
+        };
+        self.recent_online.last.get(&user_id).copied()
     }
 
     pub fn chat_user(&self, chat_id: i64) -> Option<&User> {
@@ -2603,6 +2652,15 @@ impl App {
 
     // ---- TDLib updates -------------------------------------------------
 
+    fn observe_presence(&mut self, user_id: i64, before: Option<Presence>, status: &UserStatus) {
+        let now = chrono::Utc::now().timestamp();
+        if let Some(at) = self.recent_online.observe(user_id, before, status, now)
+            && let Some(archive) = &self.archive
+        {
+            archive.record_online(user_id, at);
+        }
+    }
+
     fn on_update(&mut self, update: Update) -> Task<Message> {
         match update {
             Update::AuthorizationState(u) => return self.on_auth(u.authorization_state),
@@ -2690,6 +2748,8 @@ impl App {
                 self.scope_mute.insert(Scope::of(&u.scope), u.notification_settings.mute_for);
             }
             Update::UserStatus(u) => {
+                let before = self.users.get(&u.user_id).map(|user| user.presence);
+                self.observe_presence(u.user_id, before, &u.status);
                 if let Some(user) = self.users.get_mut(&u.user_id) {
                     user.presence = Presence::of(&u.status);
                 }
@@ -2746,7 +2806,12 @@ impl App {
                 }
             }
             Update::User(u) => {
-                self.users.insert(u.user.id, User::from(&u.user));
+                let user = User::from(&u.user);
+                let before = self.users.get(&u.user.id).map(|user| user.presence);
+                if before != Some(user.presence) {
+                    self.observe_presence(u.user.id, before, &u.user.status);
+                }
+                self.users.insert(u.user.id, user);
             }
             Update::Supergroup(u) => {
                 if let Some(username) = tg::primary_username(u.supergroup.usernames.as_ref()) {
@@ -6688,6 +6753,32 @@ fn parse_when(arg: &str, now: chrono::DateTime<chrono::Local>) -> Option<i32> {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    #[test]
+    fn records_online_samples_for_recently_seen_users() {
+        use tdlib_rs::types::{UserStatusOffline, UserStatusOnline, UserStatusRecently};
+
+        let mut history = RecentOnline::default();
+        let online = UserStatus::Online(UserStatusOnline { expires: 130 });
+        let recently = UserStatus::Recently(UserStatusRecently::default());
+        let offline = UserStatus::Offline(UserStatusOffline { was_online: 127 });
+
+        assert_eq!(history.observe(1, None, &recently, 90), None);
+        assert_eq!(history.observe(1, Some(Presence::Recently), &online, 100), Some(100));
+        assert_eq!(history.observe(1, Some(Presence::Online), &online, 120), Some(120));
+        assert_eq!(history.observe(1, Some(Presence::Online), &online, 130), None);
+        assert_eq!(history.observe(1, Some(Presence::Online), &recently, 132), None);
+        assert_eq!(history.last.get(&1), Some(&120));
+
+        // The first user snapshot after startup can already be Online.
+        assert_eq!(history.observe(2, None, &online, 105), None);
+        assert_eq!(history.observe(2, Some(Presence::Online), &recently, 133), Some(105));
+
+        assert_eq!(history.observe(3, None, &online, 110), None);
+        assert_eq!(history.observe(3, Some(Presence::Online), &offline, 134), None);
+        assert_eq!(history.observe(3, Some(Presence::Offline(127)), &recently, 135), None);
+        assert_eq!(history.last.get(&3), None);
+    }
 
     #[test]
     fn emoji_and_sticker_permissions_follow_group_restrictions() {
