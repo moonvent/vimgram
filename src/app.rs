@@ -7,8 +7,8 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::scrollable::RelativeOffset;
 use iced::{Size, Subscription, Task, Theme, window};
-use tdlib_rs::enums::{AuthorizationState, Update};
-use tdlib_rs::types::{ChatNotificationSettings, ChatPhotoInfo, ChatPosition};
+use tdlib_rs::enums::{AuthorizationState, ChatMemberStatus, ChatType, Update};
+use tdlib_rs::types::{ChatNotificationSettings, ChatPermissions, ChatPhotoInfo, ChatPosition};
 
 use crate::archive::{Archive, Record};
 use crate::config::{self, Config};
@@ -49,6 +49,7 @@ const RESUME_BACK: Duration = Duration::from_secs(5);
 const SCROLL_PIXELS: f32 = 40.0;
 /// While typing, Telegram gets the draft this often.
 const DRAFT_DELAY: Duration = Duration::from_secs(1);
+const STICKER_SUGGESTION_LIMIT: i32 = 12;
 /// Messages kept visible above and below the cursor, like Vim's `scrolloff`.
 const SCROLLOFF: usize = 2;
 /// Pixels `j`/`k` scroll inside a message taller than the screen, at least.
@@ -243,6 +244,8 @@ pub enum Message {
     ToggleEmoji,
     EmojiTab(usize),
     EmojiPick(String),
+    SuggestedStickers { request: u64, public: bool, result: Result<Vec<Media>, String> },
+    SendSuggestedSticker { request: u64, file: i32 },
     /// Emoji that can be put as a reaction to the message (`R`).
     Reactions {
         chat_id: i64,
@@ -255,6 +258,7 @@ pub enum Message {
     CustomEmoji(Result<Vec<(i64, Media)>, String>),
     ClickFolder(usize),
     ClickChat(i64),
+    ClickCompose,
     /// Click on the photo or video beside the chat: the keys go to it.
     FocusViewer,
     /// A message found by the chat filter was clicked.
@@ -455,14 +459,66 @@ pub struct Chat {
     mute: Mute,
     /// All of its notification settings, to change one keeping the rest.
     notify: ChatNotificationSettings,
-    /// The supergroup or channel it is, for your membership.
-    supergroup: Option<i64>,
+    source: ChatType,
+    writing: WritingPermissions,
     /// Order within each chat list the chat belongs to.
     positions: HashMap<ListKey, i64>,
     /// File id of the small chat photo.
     pub avatar: Option<i32>,
     /// What you were writing here, on any device.
     draft: tg::Draft,
+}
+
+#[derive(Clone, Copy)]
+struct WritingPermissions {
+    text: bool,
+    stickers: bool,
+}
+
+impl WritingPermissions {
+    const ALL: Self = Self { text: true, stickers: true };
+    const NONE: Self = Self { text: false, stickers: false };
+
+    fn of(permissions: &ChatPermissions) -> Self {
+        Self { text: permissions.can_send_basic_messages, stickers: permissions.can_send_other_messages }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GroupWriting {
+    Denied,
+    Admin,
+    Member,
+    Restricted(WritingPermissions),
+}
+
+impl GroupWriting {
+    fn of(status: &ChatMemberStatus, can_write_without_joining: bool, admins_only: bool) -> Self {
+        use ChatMemberStatus as S;
+        match status {
+            S::Creator(c) if c.is_member || can_write_without_joining => Self::Admin,
+            S::Administrator(_) => Self::Admin,
+            _ if admins_only => Self::Denied,
+            S::Restricted(r) if r.is_member || can_write_without_joining => {
+                Self::Restricted(WritingPermissions::of(&r.permissions))
+            }
+            S::Member(_) => Self::Member,
+            S::Left if can_write_without_joining => Self::Member,
+            _ => Self::Denied,
+        }
+    }
+
+    fn permissions(self, defaults: WritingPermissions) -> WritingPermissions {
+        match self {
+            Self::Denied => WritingPermissions::NONE,
+            Self::Admin => WritingPermissions::ALL,
+            Self::Member => defaults,
+            Self::Restricted(rights) => WritingPermissions {
+                text: defaults.text && rights.text,
+                stickers: defaults.stickers && rights.stickers,
+            },
+        }
+    }
 }
 
 impl Chat {
@@ -843,6 +899,13 @@ pub struct Status {
     pub error: bool,
 }
 
+pub struct StickerSuggestions {
+    pub request: u64,
+    emoji: &'static str,
+    pub items: Vec<Media>,
+    pub selected: Option<usize>,
+}
+
 pub struct App {
     cfg: Config,
     /// `:restart`: start again once closed.
@@ -857,6 +920,9 @@ pub struct App {
     pub actions: HashMap<i64, Vec<(Sender, &'static str)>>,
     /// Your standing in each supergroup and channel, by supergroup id.
     memberships: HashMap<i64, Membership>,
+    basic_group_writing: HashMap<i64, GroupWriting>,
+    supergroup_writing: HashMap<i64, GroupWriting>,
+    ready_secret_chats: HashSet<i32>,
     /// Supergroups holding the comments of a channel, by supergroup id.
     discussions: HashSet<i64>,
     archive: Option<Archive>,
@@ -973,7 +1039,10 @@ pub struct App {
     folder_chosen: bool,
     /// The emoji panel, while open.
     pub emoji: Option<Picker>,
+    emoji_enabled: bool,
     pub recent_emoji: Vec<String>,
+    pub sticker_suggestions: Option<StickerSuggestions>,
+    sticker_request: u64,
     /// (chat, message) of the messages we sent without sound.
     silent_sent: HashSet<(i64, i64)>,
     /// The chat (not comments) whose draft the compose line holds, and
@@ -1070,6 +1139,9 @@ impl App {
             users: HashMap::new(),
             actions: HashMap::new(),
             memberships: HashMap::new(),
+            basic_group_writing: HashMap::new(),
+            supergroup_writing: HashMap::new(),
+            ready_secret_chats: HashSet::new(),
             discussions: HashSet::new(),
             archive,
             scope_mute: HashMap::new(),
@@ -1142,7 +1214,10 @@ impl App {
             attachments: Vec::new(),
             folder_chosen: false,
             emoji: None,
+            emoji_enabled: true,
             recent_emoji: emoji::load_recent(),
+            sticker_suggestions: None,
+            sticker_request: 0,
             silent_sent,
             draft_chat: None,
             draft_sent: tg::Draft::default(),
@@ -1300,7 +1375,7 @@ impl App {
     }
 
     pub fn membership(&self, chat: &Chat) -> Option<Membership> {
-        self.memberships.get(&chat.supergroup?).copied()
+        self.memberships.get(&ChatKind::supergroup(&chat.source)?).copied()
     }
 
     /// A channel you can only read: only its owner and some admins post.
@@ -1308,6 +1383,36 @@ impl App {
         self.chats
             .get(&chat_id)
             .is_some_and(|c| c.kind == ChatKind::Channel && self.membership(c) != Some(Membership::Poster))
+    }
+
+    fn writing_permissions(&self) -> WritingPermissions {
+        let Some(chat) = self.open.as_ref().and_then(|open| self.chats.get(&open.id)) else {
+            return WritingPermissions::NONE;
+        };
+        match &chat.source {
+            ChatType::Private(p) if self.users.get(&p.user_id).is_none_or(|u| !u.deleted) => chat.writing,
+            ChatType::Secret(s) if self.ready_secret_chats.contains(&s.secret_chat_id) => chat.writing,
+            ChatType::Supergroup(s) if s.is_channel => {
+                if self.membership(chat) == Some(Membership::Poster) {
+                    WritingPermissions::ALL
+                } else {
+                    WritingPermissions::NONE
+                }
+            }
+            ChatType::Supergroup(s) => self.supergroup_writing.get(&s.supergroup_id)
+                .map_or(WritingPermissions::NONE, |rights| rights.permissions(chat.writing)),
+            ChatType::BasicGroup(g) => self.basic_group_writing.get(&g.basic_group_id)
+                .map_or(WritingPermissions::NONE, |rights| rights.permissions(chat.writing)),
+            _ => WritingPermissions::NONE,
+        }
+    }
+
+    pub fn can_write_message(&self) -> bool {
+        self.auth == Auth::Ready && self.writing_permissions().text
+    }
+
+    pub fn can_focus_compose(&self) -> bool {
+        self.can_write_message() && self.recorder.is_none() && self.confirm.is_none()
     }
 
     /// Writing in the open chat, or why not (shown as the error).
@@ -1407,7 +1512,7 @@ impl App {
         };
         let looking = self.looking() && self.open.as_ref().is_some_and(|o| o.id == chat.id);
         let age = chrono::Utc::now().timestamp() - i64::from(msg.date);
-        let comments = chat.supergroup.is_some_and(|id| self.discussions.contains(&id));
+        let comments = ChatKind::supergroup(&chat.source).is_some_and(|id| self.discussions.contains(&id));
         if looking || self.muted(chat) || age > NOTIFY_MAX_AGE || (comments && !to_me) {
             return Task::none();
         }
@@ -1543,7 +1648,6 @@ impl App {
 
     /// Size of the message list, which shrinks with the compose box.
     pub fn viewport(&self) -> (f32, f32) {
-        let pinned = self.open.as_ref().is_some_and(|o| !o.pins.is_empty() && !o.pins_only());
         // A channel you can't post in has a one-line bar instead.
         let read_only = self.open.as_ref().is_some_and(|o| self.read_only(o.id));
         let empty = Input::default();
@@ -1551,11 +1655,16 @@ impl App {
             self.size,
             if read_only { &empty } else { &self.input },
             !read_only && view::has_banner(self),
-            pinned,
+            self.shows_pinned_bar(),
             self.emoji.is_some(),
             self.playing_elsewhere().is_some(),
             self.side_viewer(),
+            self.sticker_suggestions.as_ref().is_some_and(|s| !s.items.is_empty()),
         )
+    }
+
+    pub fn shows_pinned_bar(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| !o.pins.is_empty() && !o.pins_only())
     }
 
     /// A photo or video is open beside the chat.
@@ -1582,11 +1691,98 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        self.sync_emoji();
+        let stickers = self.refresh_sticker_suggestions();
         let read = self.end_preview();
         let follow = self.follow_compose_cursor();
         let draft = self.draft_changed();
         // Whatever changed, make sure what is on screen gets downloaded.
-        Task::batch([task, read, follow, draft, self.fetch_visible(), self.sync_tray()])
+        Task::batch([task, stickers, read, follow, draft, self.fetch_visible(), self.sync_tray()])
+    }
+
+    fn suggestion_emoji(&self) -> Option<&'static str> {
+        if !matches!(self.mode, Mode::Normal | Mode::Insert | Mode::Text)
+            || (self.mode == Mode::Normal && self.focus != Focus::Messages)
+            || self.forward.is_some()
+            || matches!(self.compose, Compose::Edit(_))
+            || !self.attachments.is_empty()
+            || self.emoji.as_ref().is_some_and(|p| p.react.is_some())
+            || self.viewer_keys()
+            || !self.can_write_message()
+            || !self.writing_permissions().stickers
+        {
+            return None;
+        }
+        emoji::single(self.input.as_str())
+    }
+
+    fn refresh_sticker_suggestions(&mut self) -> Task<Message> {
+        let Some((emoji, chat_id)) = self.suggestion_emoji().zip(self.open.as_ref().map(|o| o.id)) else {
+            self.sticker_suggestions = None;
+            return Task::none();
+        };
+        if self.sticker_suggestions.as_ref().is_some_and(|s| s.emoji == emoji) {
+            return Task::none();
+        }
+        self.sticker_request += 1;
+        let request = self.sticker_request;
+        self.sticker_suggestions = Some(StickerSuggestions { request, emoji, items: Vec::new(), selected: None });
+        Task::perform(tg::matching_stickers(chat_id, emoji.to_owned(), STICKER_SUGGESTION_LIMIT), move |result| {
+            Message::SuggestedStickers { request, public: false, result }
+        })
+    }
+
+    fn suggested_stickers(&mut self, request: u64, public: bool, result: Result<Vec<Media>, String>) -> Task<Message> {
+        let emoji = self.suggestion_emoji();
+        let Some(suggestions) = self.sticker_suggestions.as_mut()
+            .filter(|s| s.request == request && Some(s.emoji) == emoji)
+        else {
+            return Task::none();
+        };
+        for sticker in result.unwrap_or_default() {
+            if !suggestions.items.iter().any(|s| s.inline_file() == sticker.inline_file()) {
+                suggestions.items.push(sticker);
+                if suggestions.items.len() == STICKER_SUGGESTION_LIMIT as usize {
+                    break;
+                }
+            }
+        }
+        if public || suggestions.items.len() == STICKER_SUGGESTION_LIMIT as usize {
+            return Task::none();
+        }
+        Task::perform(tg::public_stickers(suggestions.emoji.to_owned(), STICKER_SUGGESTION_LIMIT), move |result| {
+            Message::SuggestedStickers { request, public: true, result }
+        })
+    }
+
+    fn send_suggested_sticker(&mut self, request: u64, file_id: i32) -> Task<Message> {
+        let Some(emoji) = self.suggestion_emoji() else {
+            return Task::none();
+        };
+        let Some(Media::Sticker { file, .. }) = self.sticker_suggestions.as_ref()
+            .filter(|s| s.request == request && s.emoji == emoji)
+            .and_then(|s| s.items.iter().find(|item| item.inline_file() == Some(file_id)))
+        else {
+            return Task::none();
+        };
+        let Some(open) = &self.open else {
+            return Task::none();
+        };
+        let options = SendOptions {
+            thread: open.thread_root(),
+            reply_to: match self.compose {
+                Compose::Reply(id) => Some(id),
+                _ => None,
+            },
+            ..SendOptions::default()
+        };
+        let (chat_id, file) = (open.id, *file);
+        self.input.clear();
+        self.compose = Compose::New;
+        if self.mode == Mode::Text {
+            self.mode = Mode::Normal;
+        }
+        Task::perform(tg::send_sticker(chat_id, file, emoji.to_owned(), options), Message::Done)
     }
 
     /// The compose line as the chat's draft; not while it edits a message
@@ -2116,7 +2312,7 @@ impl App {
             }
             Message::ToggleEmoji => {
                 if self.emoji.is_some() {
-                    self.close_emoji();
+                    self.dismiss_emoji();
                     Task::none()
                 } else {
                     self.act(Action::Emoji)
@@ -2129,6 +2325,8 @@ impl App {
                 Task::none()
             }
             Message::EmojiPick(e) => self.pick_emoji(e),
+            Message::SuggestedStickers { request, public, result } => self.suggested_stickers(request, public, result),
+            Message::SendSuggestedSticker { request, file } => self.send_suggested_sticker(request, file),
             Message::CustomEmoji(result) => match result {
                 Ok(found) => {
                     self.custom_emoji.extend(found);
@@ -2204,6 +2402,7 @@ impl App {
                 self.focus = Focus::Chats;
                 self.act(Action::Open)
             }
+            Message::ClickCompose => self.focus_compose(),
             Message::ClickHit(i) => {
                 self.viewer_focused = false;
                 self.hit = Some(i);
@@ -2345,7 +2544,8 @@ impl App {
                     read_inbox: c.last_read_inbox_message_id,
                     mute: Mute::of(&c.notification_settings),
                     notify: c.notification_settings.clone(),
-                    supergroup: ChatKind::supergroup(&c.r#type),
+                    source: c.r#type,
+                    writing: WritingPermissions::of(&c.permissions),
                     positions: HashMap::new(),
                     avatar: avatar_of(c.photo.as_ref()),
                     draft: tg::Draft::of(c.draft_message.as_ref()),
@@ -2359,6 +2559,11 @@ impl App {
             Update::ChatDraftMessage(u) => {
                 if let Some(chat) = self.chats.get_mut(&u.chat_id) {
                     chat.draft = tg::Draft::of(u.draft_message.as_ref());
+                }
+            }
+            Update::ChatPermissions(u) => {
+                if let Some(chat) = self.chats.get_mut(&u.chat_id) {
+                    chat.writing = WritingPermissions::of(&u.permissions);
                 }
             }
             Update::ChatTitle(u) => {
@@ -2466,10 +2671,30 @@ impl App {
             }
             Update::Supergroup(u) => {
                 self.memberships.insert(u.supergroup.id, Membership::of(&u.supergroup.status));
+                self.supergroup_writing.insert(u.supergroup.id, GroupWriting::of(
+                    &u.supergroup.status, !u.supergroup.join_to_send_messages, u.supergroup.is_broadcast_group,
+                ));
                 if u.supergroup.has_linked_chat && !u.supergroup.is_channel {
                     self.discussions.insert(u.supergroup.id);
                 } else {
                     self.discussions.remove(&u.supergroup.id);
+                }
+            }
+            Update::BasicGroup(u) => {
+                let group = u.basic_group;
+                let rights = if group.is_active {
+                    GroupWriting::of(&group.status, false, false)
+                } else {
+                    GroupWriting::Denied
+                };
+                self.basic_group_writing.insert(group.id, rights);
+            }
+            Update::SecretChat(u) => {
+                let secret = u.secret_chat;
+                if matches!(secret.state, tdlib_rs::enums::SecretChatState::Ready) {
+                    self.ready_secret_chats.insert(secret.id);
+                } else {
+                    self.ready_secret_chats.remove(&secret.id);
                 }
             }
             Update::NewMessage(u) => {
@@ -3384,6 +3609,15 @@ impl App {
         if let Some(Media::Photo { full, .. }) = self.viewer_media() {
             wanted.push((full.id, Kind::Image, Size::ZERO, media::PRIORITY_VIEWER));
         }
+        if let Some(suggestions) = &self.sticker_suggestions {
+            for sticker in &suggestions.items {
+                if let Some(file) = sticker.inline_file() {
+                    // This decode is reused at full size if the sticker is sent.
+                    let size = view::media_size(sticker, f32::INFINITY);
+                    wanted.push((file, Kind::of(sticker), size, media::PRIORITY_INLINE));
+                }
+            }
+        }
 
         let visible: HashSet<i32> = wanted.iter().map(|w| w.0).collect();
         self.media.retain_visible(&visible);
@@ -3467,6 +3701,8 @@ impl App {
         let id = open.id;
         // What was written in the chat left stays its draft.
         let saved = self.save_draft();
+        self.close_emoji();
+        self.sticker_suggestions = None;
         self.draft_chat = open.thread.is_none().then_some(id);
         self.open = Some(open);
         self.end_selection();
@@ -4199,7 +4435,14 @@ impl App {
     // ---- keyboard ------------------------------------------------------
 
     fn on_key(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
-        if self.emoji.is_some() && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal) {
+        let emoji_focused = self.emoji.as_ref().is_some_and(|picker| picker.focused);
+        if self.mode == Mode::Insert && !emoji_focused && mods.is_empty()
+            && let Key::Named(key) = key
+            && let Some(task) = self.key_sticker_suggestions(*key)
+        {
+            return task;
+        }
+        if emoji_focused && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal) {
             return self.key_emoji(key, physical, mods, text);
         }
         match self.mode {
@@ -4242,8 +4485,66 @@ impl App {
         }
     }
 
+    fn key_sticker_suggestions(&mut self, key: Named) -> Option<Task<Message>> {
+        let suggestions = self.sticker_suggestions.as_mut().filter(|s| !s.items.is_empty())?;
+        let selected = match (suggestions.selected, key) {
+            (None, Named::ArrowUp) => 0,
+            (Some(i), Named::ArrowLeft) => i.saturating_sub(1),
+            (Some(i), Named::ArrowRight) => (i + 1).min(suggestions.items.len() - 1),
+            (Some(i), Named::Enter) => {
+                let request = suggestions.request;
+                let file = suggestions.items[i].inline_file()?;
+                return Some(self.send_suggested_sticker(request, file));
+            }
+            (Some(_), Named::ArrowDown | Named::Escape) => {
+                suggestions.selected = None;
+                return Some(Task::none());
+            }
+            _ => {
+                suggestions.selected = None;
+                return None;
+            }
+        };
+        suggestions.selected = Some(selected);
+        Some(iced::widget::operation::scroll_to(
+            view::STICKER_SUGGESTIONS_ID,
+            iced::widget::scrollable::AbsoluteOffset {
+                x: Some(selected as f32 * view::STICKER_SUGGESTION_CELL),
+                y: None,
+            },
+        ))
+    }
+
     fn emoji_rows(&self) -> usize {
-        view::emoji_rows(self.viewport().1)
+        view::emoji_rows(self)
+    }
+
+    fn focus_compose(&mut self) -> Task<Message> {
+        if !self.can_focus_compose() {
+            return Task::none();
+        }
+        if let Some(picker) = &mut self.emoji {
+            if picker.react.is_some() {
+                self.close_emoji();
+            } else {
+                picker.focused = false;
+                picker.searching = false;
+            }
+        }
+        self.viewer_focused = false;
+        if self.forward.is_none() {
+            self.focus = Focus::Messages;
+        }
+        if let Some(suggestions) = &mut self.sticker_suggestions {
+            suggestions.selected = None;
+        }
+        if self.mode == Mode::Insert {
+            return Task::none();
+        }
+        self.reading = None;
+        self.pending.clear();
+        self.text_pending = TextPending::default();
+        self.act(Action::Append)
     }
 
     fn open_emoji(&mut self) {
@@ -4251,15 +4552,42 @@ impl App {
             self.error("Open a chat first (Enter)");
             return;
         }
+        if !self.can_write_message() {
+            self.error("You can't write in this chat");
+            return;
+        }
         self.focus = Focus::Messages;
         self.mode = Mode::Insert;
-        self.emoji = Some(Picker::new(&self.recent_emoji));
-        self.scroll_messages();
+        self.emoji_enabled = true;
+        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
+            self.close_emoji();
+        }
+        self.sync_emoji();
+        if let Some(picker) = &mut self.emoji {
+            picker.focused = true;
+        }
+    }
+
+    fn sync_emoji(&mut self) {
+        if self.emoji_enabled && self.can_write_message() {
+            if self.emoji.is_none() {
+                self.emoji = Some(Picker::new(&self.recent_emoji));
+                self.scroll_messages();
+            }
+        } else if self.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
+            self.close_emoji();
+        }
+    }
+
+    fn dismiss_emoji(&mut self) {
+        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
+            self.emoji_enabled = false;
+        }
+        self.close_emoji();
     }
 
     fn close_emoji(&mut self) {
         if self.emoji.take().is_some() {
-            emoji::save_recent(&self.recent_emoji);
             self.scroll_messages();
         }
     }
@@ -4267,12 +4595,13 @@ impl App {
     fn insert_emoji(&mut self, e: &str) {
         self.input.insert(e);
         emoji::remember(&mut self.recent_emoji, e);
+        emoji::save_recent(&self.recent_emoji);
         if matches!(self.mode, Mode::Normal | Mode::Text) {
             self.mode = Mode::Insert;
         }
     }
 
-    /// Keys while the emoji panel is open: h/j/k/l move, Enter inserts,
+    /// Keys while the emoji panel has focus: h/j/k/l move, Enter inserts,
     /// Tab switches groups, `/` searches by name, Esc closes.
     fn key_emoji(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
         let rows = self.emoji_rows();
@@ -4321,7 +4650,7 @@ impl App {
         let mut pick = None;
         match nkey {
             NKey::Esc | NKey::Ctrl('.') => {
-                self.close_emoji();
+                self.dismiss_emoji();
                 return Task::none();
             }
             NKey::Char('h') | NKey::Left => picker.step(-1, 0, items.len(), rows),
@@ -4354,9 +4683,16 @@ impl App {
 
     /// An emoji chosen in the panel: typed, or put as the reaction.
     fn pick_emoji(&mut self, e: String) -> Task<Message> {
-        let Some(react) = self.emoji.as_ref().and_then(|p| p.react.clone()) else {
-            self.insert_emoji(&e);
+        let Some(picker) = &self.emoji else {
             return Task::none();
+        };
+        let Some(react) = picker.react.clone() else {
+            if !self.can_focus_compose() {
+                return Task::none();
+            }
+            let focus = if picker.focused { Task::none() } else { self.focus_compose() };
+            self.insert_emoji(&e);
+            return focus;
         };
         self.close_emoji();
         if self.open.as_ref().is_none_or(|o| o.id != react.chat_id) {
@@ -4382,6 +4718,7 @@ impl App {
             Task::perform(tg::remove_reaction(chat_id, msg_id, kind), Message::Done)
         } else {
             emoji::remember(&mut self.recent_emoji, &emoji);
+            emoji::save_recent(&self.recent_emoji);
             Task::perform(tg::add_reaction(chat_id, msg_id, emoji), Message::Done)
         }
     }
@@ -6177,6 +6514,21 @@ fn save_copy(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    #[test]
+    fn emoji_and_sticker_permissions_follow_group_restrictions() {
+        let public = GroupWriting::of(&ChatMemberStatus::Left, true, false);
+        assert!(public.permissions(WritingPermissions::ALL).text);
+
+        let private = GroupWriting::of(&ChatMemberStatus::Left, false, false);
+        assert!(!private.permissions(WritingPermissions::ALL).text);
+
+        let text_only = WritingPermissions { text: true, stickers: false };
+        let restricted = GroupWriting::Restricted(text_only);
+        assert!(restricted.permissions(WritingPermissions::ALL).text);
+        assert!(!restricted.permissions(WritingPermissions::ALL).stickers);
+        assert!(!restricted.permissions(WritingPermissions::NONE).text);
+    }
 
     #[test]
     fn saved_files_never_overwrite() {

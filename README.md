@@ -89,7 +89,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `Tab` | switch between chat list and messages |
 | `J` / `K`, `gt` / `gT`, `3gt`, `Alt-1…9` | next / previous / n-th folder |
 | `Enter`, `o` | open chat (a channel opens beside the list, focus stays there; `Enter` again goes to the posts); view photo or video; play voice message or music; download a file into `~/Downloads` (files show their name and size and are never downloaded by themselves; a name taken gets ` (1)`); show a spoiler (text or media; clicking it does too) |
-| `i`, `I`, `a`, `A` | insert mode (write message / login field); `I` starts at the beginning of the message, `a`/`A` at its end |
+| `i`, `I`, `a`, `A`, click the message field | enter insert mode for a message (`i` also works in the login field). `I` starts at the beginning, and `a`/`A` or a click starts at the end of the draft |
 | `r` | reply to the message under the cursor |
 | `R` | react to the message: `h`/`j`/`k`/`l` + `Enter` or `1`–`9` picks, `/` searches, the same reaction again takes it back; clicking a reaction under a message toggles it too |
 | `cc`, `e` | edit your message |
@@ -105,7 +105,8 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `gu`, `gk` | the first unread message of the topmost private chat (`gu`) or channel (`gk`) with unread ones, opened in the folder it is in |
 | `gc`, click on "💬 N comments" | the comments of a channel post: `i` comments, `r` answers a comment, `Esc` (or `Ctrl-o`) goes back to the post |
 | `Ctrl-o`, `Ctrl-i` | back to the chat (and message, and folder) you came from — by `gu`/`gk`, `gf`, `gc`, a t.me link or opening another chat — and forward again |
-| `ge`, `Ctrl-.` in insert mode, `:emoji`, the 😀 button | emoji panel: `h`/`j`/`k`/`l` move, `Enter` inserts, `Tab`/`[`/`]`/`1`–`0` groups, `/` search by name, `Esc` closes |
+| `ge`, `Ctrl-.` in insert mode, `:emoji` | focus the emoji panel, visible on the right by default in chats you can write in. Click an emoji to insert it, or move with `h`/`j`/`k`/`l`, insert with `Enter`, switch groups with `Tab`/`[`/`]`/`1`-`0`, and search with `/`. Toggle the panel with 😀 or close it with `Esc` while it has focus |
+| One emoji in the compose field | matching static and animated stickers. Click a sticker to send it, or use `↑` while typing to select the first suggestion, `←`/`→` to move, and `Enter` to send |
 | `gh`, click on "edited" | how the message was edited: its earlier texts under it, oldest first, each with when it was written; `gh` again hides them. Telegram keeps only the last text, so the client records every change it sees (from then on, in any chat, in the archive) |
 | `yy`, `Y` | copy message text (or chat title) to the clipboard |
 | `gy` | copy part of the message text: a cursor in it (`READ`), the moves of Text mode, then `yiw` (the word), `yw`, `ye`, `y$`, `yy`, or `v`/`V` to select and `y`; copying or `Esc` goes back |

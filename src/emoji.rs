@@ -32,6 +32,8 @@ fn base_tone(e: &&'static Emoji) -> bool {
 pub struct Picker {
     pub tab: usize,
     pub cursor: usize,
+    /// The panel is receiving keyboard input.
+    pub focused: bool,
     /// First grid row on screen.
     pub top: usize,
     /// Typing a search query (after `/`).
@@ -59,6 +61,7 @@ impl Picker {
 
     pub fn reactions(react: React) -> Self {
         Picker {
+            focused: true,
             react: Some(react),
             ..Default::default()
         }
@@ -141,6 +144,10 @@ pub fn name(emoji: &str) -> &'static str {
     emojis::get(emoji).map_or("", Emoji::name)
 }
 
+pub fn single(input: &str) -> Option<&'static str> {
+    emojis::get(input.trim()).map(Emoji::as_str)
+}
+
 fn recent_path() -> std::path::PathBuf {
     crate::config::dirs().data_dir().join("recent_emoji")
 }
@@ -162,6 +169,16 @@ pub fn save_recent(recent: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_a_single_emoji_for_sticker_suggestions() {
+        assert_eq!(single(" 👩🏽‍💻 "), Some("👩🏽‍💻"));
+        assert_eq!(single("🇮🇹"), Some("🇮🇹"));
+        assert_eq!(single("❤"), Some("❤️"));
+        assert_eq!(single(""), None);
+        assert_eq!(single("👋👋"), None);
+        assert_eq!(single("Hello 👋"), None);
+    }
 
     #[test]
     fn tabs_and_search() {

@@ -12,7 +12,7 @@ use iced::mouse::Interaction;
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Size, Theme, font};
 use iced_video_player::VideoPlayer;
 
-use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, SPOILER_LINK, VideoPlayback, VoicePlayback};
+use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, SPOILER_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
 use crate::config;
 use crate::emoji::{self, Picker};
 use crate::feed::Feed;
@@ -50,6 +50,9 @@ pub const MAX_COMPOSE_LINES: usize = 8;
 /// The 😀 button right of the compose line, and the space before it.
 const COMPOSE_BUTTON: f32 = 32.0;
 const COMPOSE_GAP: f32 = 8.0;
+pub const STICKER_SUGGESTIONS_ID: &str = "sticker-suggestions";
+pub const STICKER_SUGGESTION_CELL: f32 = 66.0;
+const STICKER_SUGGESTIONS_H: f32 = STICKER_SUGGESTION_CELL + 12.0;
 const BANNER_H: f32 = 24.0;
 const REPLY_H: f32 = 28.0;
 const PHOTO_MAX: Size = Size::new(420.0, 380.0);
@@ -78,10 +81,11 @@ const EMOJI_CELL: f32 = 36.0;
 const EMOJI_PAD: f32 = 8.0;
 const EMOJI_TABS_H: f32 = 34.0;
 const EMOJI_LINE_H: f32 = 22.0;
-pub const EMOJI_W: f32 = EMOJI_CELL * emoji::COLS as f32 + 2.0 * EMOJI_PAD + 1.0;
+const EMOJI_W: f32 = EMOJI_CELL * emoji::COLS as f32 + 2.0 * EMOJI_PAD + 1.0;
 
-/// Grid rows that fit next to a message list of this height.
-pub fn emoji_rows(height: f32) -> usize {
+/// Grid rows that fit beside the messages and compose box.
+pub fn emoji_rows(app: &App) -> usize {
+    let height = chat_body_height(app.size, app.shows_pinned_bar(), app.playing_elsewhere().is_some());
     (((height - EMOJI_TABS_H - 2.0 * EMOJI_LINE_H - 2.0 * EMOJI_PAD) / EMOJI_CELL).floor() as usize).max(1)
 }
 
@@ -126,9 +130,13 @@ fn pane_width(size: Size, side: bool) -> f32 {
     size.width - FOLDER_W - SIDEBAR_W - 1.0 - side
 }
 
+fn emoji_width(size: Size, side: bool) -> f32 {
+    EMOJI_W.min(pane_width(size, side).max(0.0) * 0.48)
+}
+
 /// Width of the compose text, between the pane's padding and the 😀 button.
 pub fn compose_text_width(size: Size, emoji: bool, side: bool) -> f32 {
-    let panel = if emoji { EMOJI_W } else { 0.0 };
+    let panel = if emoji { emoji_width(size, side) } else { 0.0 };
     pane_width(size, side) - 2.0 * MSG_PAD_X - COMPOSE_BUTTON - COMPOSE_GAP - panel
 }
 
@@ -144,6 +152,12 @@ fn compose_height(input: &Input, width: f32, banner: bool) -> f32 {
     20.0 + lines as f32 * LINE_H + if banner { BANNER_H } else { 0.0 }
 }
 
+fn chat_body_height(size: Size, pinned: bool, player: bool) -> f32 {
+    let pinned = if pinned { PINNED_H + 1.0 } else { 0.0 };
+    let player = if player { PLAYER_H + 1.0 } else { 0.0 };
+    size.height - STATUS_H - HEADER_H - 1.0 - pinned - player
+}
+
 /// Width and height available to the message list.
 pub fn messages_viewport(
     size: Size,
@@ -153,13 +167,13 @@ pub fn messages_viewport(
     emoji: bool,
     player: bool,
     side: bool,
+    stickers: bool,
 ) -> (f32, f32) {
-    let panel = if emoji { EMOJI_W } else { 0.0 };
+    let panel = if emoji { emoji_width(size, side) } else { 0.0 };
     let width = pane_width(size, side) - 2.0 * MSG_PAD_X - MSG_AVATAR - MSG_AVATAR_GAP - panel;
-    let pinned = if pinned { PINNED_H + 1.0 } else { 0.0 };
-    let player = if player { PLAYER_H + 1.0 } else { 0.0 };
     let compose = compose_height(compose, compose_text_width(size, emoji, side), banner);
-    let height = size.height - STATUS_H - HEADER_H - 2.0 - pinned - player - compose - LIST_BOTTOM;
+    let stickers = if stickers { STICKER_SUGGESTIONS_H + 1.0 } else { 0.0 };
+    let height = chat_body_height(size, pinned, player) - 1.0 - compose - stickers - LIST_BOTTOM;
     (width.max(100.0), height.max(LINE_H))
 }
 
@@ -1198,15 +1212,20 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
     } else {
         messages
     };
-    let messages: Element<_> = match &app.emoji {
-        Some(picker) => row![messages, rule::vertical(1), emoji_panel(app, picker)]
+    let mut body = column![messages, rule::horizontal(1)].width(Length::Fill);
+    if let Some(suggestions) = &app.sticker_suggestions
+        && !suggestions.items.is_empty()
+    {
+        body = body.push(sticker_suggestions(app, suggestions)).push(rule::horizontal(1));
+    }
+    let body = body.push(compose(app)).height(Length::Fill);
+    let body: Element<_> = match &app.emoji {
+        Some(picker) => row![body, rule::vertical(1), emoji_panel(app, picker)]
             .height(Length::Fill)
             .into(),
-        None => messages,
+        None => body.into(),
     };
-    pane.push(messages)
-        .push(rule::horizontal(1))
-        .push(compose(app))
+    pane.push(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1275,11 +1294,13 @@ fn to_latest_button<'a>() -> Element<'a, Message> {
 }
 
 fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
+    let width = emoji_width(app.size, app.side_viewer()) - 1.0;
+    let cell_width = (width - 2.0 * EMOJI_PAD).max(0.0) / emoji::COLS as f32;
     let tabs = Row::with_children(emoji::TABS.iter().enumerate().map(|(i, (icon, _))| {
         let active = i == picker.tab && picker.query.is_empty();
         mouse_area(
             container(text(*icon).size(17).font(EMOJI))
-                .width(EMOJI_CELL * emoji::COLS as f32 / emoji::TABS.len() as f32)
+                .width(cell_width * emoji::COLS as f32 / emoji::TABS.len() as f32)
                 .height(EMOJI_TABS_H - 4.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
@@ -1299,7 +1320,10 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
         tabs.into()
     };
 
-    let search = if picker.searching {
+    let search = if !picker.focused {
+        let key = if app.mode == Mode::Insert { "Ctrl-." } else { "ge" };
+        keys_text(app, &[(key, "focus")])
+    } else if picker.searching {
         rich_text([span(format!("/{}▏", picker.query)).color(muted(&app.theme))])
     } else if !picker.query.is_empty() {
         with_keys(app, format!("/{}", picker.query), muted(&app.theme), &[("Esc", "close")])
@@ -1310,8 +1334,7 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
     };
 
     let items = picker.items(&app.recent_emoji);
-    let (_, height) = app.viewport();
-    let rows = emoji_rows(height);
+    let rows = emoji_rows(app);
     let grid: Element<_> = if items.is_empty() {
         text(if picker.query.is_empty() { "Nothing here yet" } else { "No emoji found" })
             .size(13)
@@ -1326,10 +1349,10 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
                 .take(rows)
                 .map(|(row_i, chunk)| {
                     Row::with_children(chunk.iter().enumerate().map(|(col, e)| {
-                        let selected = row_i * emoji::COLS + col == picker.cursor;
+                        let selected = picker.focused && row_i * emoji::COLS + col == picker.cursor;
                         mouse_area(
-                            container(text(*e).size(22).font(EMOJI))
-                                .width(EMOJI_CELL)
+                            container(text(*e).size(22.0_f32.min(cell_width)).font(EMOJI))
+                                .width(cell_width)
                                 .height(EMOJI_CELL)
                                 .align_x(Alignment::Center)
                                 .align_y(Alignment::Center)
@@ -1344,7 +1367,11 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
         )
         .into()
     };
-    let name = items.get(picker.cursor).map_or("", |e| emoji::name(e));
+    let name = if picker.focused {
+        items.get(picker.cursor).map_or("", |e| emoji::name(e))
+    } else {
+        ""
+    };
 
     mouse_area(
         container(
@@ -1362,7 +1389,7 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
             ]
             .spacing(0),
         )
-        .width(EMOJI_W - 1.0)
+        .width(width.max(0.0))
         .height(Length::Fill)
         .padding(EMOJI_PAD)
         .clip(true),
@@ -2360,6 +2387,45 @@ fn channel_bar(app: &App, chat: &Chat) -> Element<'static, Message> {
         .into()
 }
 
+fn sticker_suggestions<'a>(app: &'a App, suggestions: &'a StickerSuggestions) -> Element<'a, Message> {
+    let cells = Row::with_children(suggestions.items.iter().enumerate().filter_map(|(i, sticker)| {
+        let Media::Sticker { file, emoji, .. } = sticker else {
+            return None;
+        };
+        let handle = match app.media.get(file.id) {
+            Some(Loaded::Image(handle)) => Some(handle),
+            Some(Loaded::Frames(frames)) => Some(frames.at(app.now.saturating_duration_since(app.clock))),
+            _ => None,
+        };
+        let preview: Element<_> = match handle {
+            Some(handle) => image(handle.clone()).width(54).height(54).content_fit(ContentFit::Contain).into(),
+            None => text(emoji).size(23).font(EMOJI).style(muted_text).into(),
+        };
+        let selected = suggestions.selected == Some(i);
+        Some(mouse_area(
+            container(preview)
+                .width(STICKER_SUGGESTION_CELL)
+                .height(STICKER_SUGGESTION_CELL)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |t: &Theme| selection_style(t, selected, true)),
+        )
+        .on_press(Message::SendSuggestedSticker { request: suggestions.request, file: file.id })
+        .interaction(Interaction::Pointer)
+        .into())
+    }));
+    container(
+        scrollable(cells)
+            .id(STICKER_SUGGESTIONS_ID)
+            .direction(Direction::Horizontal(Scrollbar::new().width(4).scroller_width(4).spacing(2)))
+            .width(Length::Fill),
+    )
+    .padding([3.0, MSG_PAD_X])
+    .width(Length::Fill)
+    .height(STICKER_SUGGESTIONS_H)
+    .into()
+}
+
 fn compose(app: &App) -> Element<'_, Message> {
     if let Some(chat) = app.open.as_ref().filter(|o| app.read_only(o.id)).and_then(|o| app.chats.get(&o.id)) {
         return channel_bar(app, chat);
@@ -2370,13 +2436,16 @@ fn compose(app: &App) -> Element<'_, Message> {
         _ => Caret::Hidden,
     };
     let editing = caret != Caret::Hidden;
+    let writable = app.can_write_message();
     let width = compose_text_width(app.size, app.emoji.is_some(), app.side_viewer());
     let lines = compose_lines(app.input.as_str(), width).clamp(1, MAX_COMPOSE_LINES);
     let content: Element<_> = if app.input.is_empty() && !editing {
         let hint: &[_] = if app.forward.is_some() {
             &[("i", "add a comment"), ("Enter", "send")]
-        } else {
+        } else if writable {
             &[("i", "write a message"), ("q", "record voice"), ("ga", "attach file"), ("ge", "emoji")]
+        } else {
+            &[("i", "write a message"), ("q", "record voice"), ("ga", "attach file")]
         };
         keys_text(app, hint).size(TEXT).into()
     } else {
@@ -2399,33 +2468,49 @@ fn compose(app: &App) -> Element<'_, Message> {
         body = body.push(banner);
     }
     body = body.push(content);
-    let open = app.emoji.is_some();
-    let button = mouse_area(
-        container(text("😀").size(18).line_height(1.0))
-            .width(COMPOSE_BUTTON)
-            .height(COMPOSE_BUTTON)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |t: &Theme| selection_style(t, open, true)),
-    )
-    .on_press(Message::ToggleEmoji)
-    .interaction(Interaction::Pointer);
-    container(row![body, button].spacing(COMPOSE_GAP).align_y(Alignment::End))
+    let mut line = row![body].spacing(COMPOSE_GAP).align_y(Alignment::End);
+    if writable {
+        let open = app.emoji.is_some();
+        let button = mouse_area(
+            container(text("😀").size(18).font(EMOJI).line_height(1.0))
+                .width(COMPOSE_BUTTON)
+                .height(LINE_H)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |t: &Theme| selection_style(t, open, true)),
+        )
+        .on_press(Message::ToggleEmoji)
+        .interaction(Interaction::Pointer);
+        line = line.push(button);
+    }
+    let field = container(line)
         .padding([10.0, MSG_PAD_X])
         .width(Length::Fill)
         .max_height(compose_height(&app.input, width, has_banner(app)))
         .clip(true)
-        .style(move |t: &Theme| compose_style(t, editing))
-        .into()
+        .style(move |t: &Theme| compose_style(t, editing, writable));
+    if app.can_focus_compose() {
+        mouse_area(field)
+            .on_press(Message::ClickCompose)
+            .interaction(Interaction::Text)
+            .into()
+    } else {
+        field.into()
+    }
 }
 
-/// The compose box being written in: a tint and a solid outline of the
-/// accent color, like the selected row of the focused pane.
-fn compose_style(t: &Theme, editing: bool) -> container::Style {
-    if !editing {
-        return container::Style::default();
-    }
+fn compose_style(t: &Theme, editing: bool, writable: bool) -> container::Style {
     let p = t.extended_palette();
+    if !editing {
+        return if writable {
+            container::Style {
+                border: iced::border::width(1).color(p.background.strong.color).rounded(4),
+                ..Default::default()
+            }
+        } else {
+            container::Style::default()
+        };
+    }
     container::Style {
         background: Some(p.primary.base.color.scale_alpha(0.12).into()),
         border: iced::border::width(2).color(p.primary.base.color).rounded(4),
@@ -2773,8 +2858,8 @@ mod tests {
     fn side_viewer_takes_half_of_the_chat_pane() {
         let size = Size::new(1416.0, 800.0);
         let input = Input::default();
-        let (full, _) = messages_viewport(size, &input, false, false, false, false, false);
-        let (side, _) = messages_viewport(size, &input, false, false, false, false, true);
+        let (full, _) = messages_viewport(size, &input, false, false, false, false, false, false);
+        let (side, _) = messages_viewport(size, &input, false, false, false, false, true, false);
         assert_eq!(side_width(size), 500.0);
         assert_eq!(full - side, 501.0);
     }

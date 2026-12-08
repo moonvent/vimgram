@@ -705,6 +705,17 @@ pub async fn send_text(chat_id: i64, text: String, options: SendOptions) -> Res<
     send(chat_id, text_content(text), options).await
 }
 
+pub async fn send_sticker(chat_id: i64, file: FileRef, emoji: String, options: SendOptions) -> Res<()> {
+    let sticker = InputMessageContent::InputMessageSticker(types::InputMessageSticker {
+        sticker: enums::InputFile::Id(types::InputFileId { id: file.id }),
+        thumbnail: None,
+        width: file.width as i32,
+        height: file.height as i32,
+        emoji,
+    });
+    send(chat_id, sticker, options).await
+}
+
 /// What a file is sent as, by its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -1202,6 +1213,7 @@ pub fn action_label(action: &enums::ChatAction) -> Option<&'static str> {
 pub struct User {
     pub name: String,
     pub presence: Presence,
+    pub deleted: bool,
     /// File id of the small profile photo.
     pub avatar: Option<i32>,
 }
@@ -1211,6 +1223,7 @@ impl From<&types::User> for User {
         User {
             name: format!("{} {}", user.first_name, user.last_name).trim().to_owned(),
             presence: Presence::of(&user.status),
+            deleted: matches!(user.r#type, enums::UserType::Deleted),
             avatar: user.profile_photo.as_ref().map(|p| p.small.id),
         }
     }
@@ -1785,6 +1798,29 @@ fn sticker_media(s: &types::Sticker) -> Media {
         kind,
         emoji: s.emoji.clone(),
     }
+}
+
+pub async fn matching_stickers(chat_id: i64, emoji: String, limit: i32) -> Res<Vec<Media>> {
+    let enums::Stickers::Stickers(found) =
+        functions::get_stickers(enums::StickerType::Regular, emoji, limit, chat_id, client())
+            .await
+            .map_err(err)?;
+    Ok(found.stickers.iter().map(sticker_media).collect())
+}
+
+pub async fn public_stickers(emoji: String, limit: i32) -> Res<Vec<Media>> {
+    let enums::Stickers::Stickers(found) = functions::search_stickers(
+        enums::StickerType::Regular,
+        emoji,
+        String::new(),
+        Vec::new(),
+        0,
+        limit,
+        client(),
+    )
+    .await
+    .map_err(err)?;
+    Ok(found.stickers.iter().map(sticker_media).collect())
 }
 
 /// The stickers behind custom emoji, by emoji id (a `Media::Sticker` each).
