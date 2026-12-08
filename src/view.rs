@@ -82,7 +82,7 @@ const EMOJI_PAD: f32 = 8.0;
 const EMOJI_TABS_H: f32 = 34.0;
 const EMOJI_LINE_H: f32 = 22.0;
 const EMOJI_W: f32 = EMOJI_CELL * emoji::COLS as f32 + 2.0 * EMOJI_PAD + 1.0;
-const SIDEBAR_TABS_H: f32 = 30.0;
+const SIDEBAR_TABS_H: f32 = 36.0;
 
 /// Grid rows that fit beside the messages and compose box.
 pub fn emoji_rows(app: &App) -> usize {
@@ -1249,22 +1249,22 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
     };
 
     let tab = |label, key, selected, message| {
-        let tip = container(text(key).size(12)).padding([4, 8]).style(container::bordered_box);
-        tooltip(
-            mouse_area(
-                container(text(label).size(13).wrapping(Wrapping::None))
-                    .width(Length::Fill)
-                    .height(SIDEBAR_TABS_H)
-                    .center_x(Length::Fill)
-                    .align_y(Alignment::Center)
-                    .style(move |theme| selection_style(theme, selected, true))
-                    .clip(true),
-            )
-            .on_press(message)
-            .interaction(Interaction::Pointer),
-            tip,
-            tooltip::Position::Bottom,
+        let caption = column![
+            text(label).size(13).line_height(1.0).wrapping(Wrapping::None),
+            text(key).size(11).line_height(1.0).wrapping(Wrapping::None).style(muted_text),
+        ]
+        .spacing(2)
+        .align_x(Alignment::Center);
+        mouse_area(
+            container(caption)
+                .height(SIDEBAR_TABS_H)
+                .center_x(Length::Fill)
+                .align_y(Alignment::Center)
+                .style(move |theme| selection_style(theme, selected, true))
+                .clip(true),
         )
+        .on_press(message)
+        .interaction(Interaction::Pointer)
     };
     let mut tabs = row![].spacing(2);
     if app.can_write_message() {
