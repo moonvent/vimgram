@@ -77,7 +77,7 @@ pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e/Alt-i sidebar tabs  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  :folder  :theme  :font 20  :autostart  :cleancache  :restart  :q";
@@ -241,10 +241,9 @@ pub enum Message {
     },
     PauseVoice,
     StopVoice,
-    /// Emoji panel: open/close, pick a tab, insert an emoji.
-    ToggleEmoji,
+    /// Sidebar: focus emoji, show the profile, or pick an emoji.
     ShowEmoji,
-    ToggleProfile,
+    ShowProfile,
     ProfileDetails { request: u64, result: Result<tg::ProfileDetails, String> },
     ProfileHistory { request: u64, count: Option<i32>, first: Option<i32> },
     EmojiTab(usize),
@@ -1096,7 +1095,7 @@ pub struct App {
     folder_chosen: bool,
     /// The emoji panel, while open.
     pub emoji: Option<Picker>,
-    emoji_enabled: bool,
+    sidebar_enabled: bool,
     profile_open: bool,
     pub profile: Option<ChatProfile>,
     profile_request: u64,
@@ -1277,7 +1276,7 @@ impl App {
             attachments: Vec::new(),
             folder_chosen: false,
             emoji: None,
-            emoji_enabled: true,
+            sidebar_enabled: config::load_sidebar(),
             profile_open: false,
             profile: None,
             profile_request: 0,
@@ -2415,25 +2414,8 @@ impl App {
                 self.scroll_messages();
                 Task::none()
             }
-            Message::ToggleEmoji => {
-                if self.profile_visible() {
-                    self.show_emoji();
-                    Task::none()
-                } else if self.emoji.is_some() {
-                    self.dismiss_emoji();
-                    Task::none()
-                } else {
-                    self.act(Action::Emoji)
-                }
-            }
-            Message::ShowEmoji => {
-                self.show_emoji();
-                Task::none()
-            }
-            Message::ToggleProfile => {
-                self.toggle_profile();
-                Task::none()
-            }
+            Message::ShowEmoji => self.act(Action::Emoji),
+            Message::ShowProfile => self.act(Action::Profile),
             Message::ProfileDetails { request, result } => {
                 if let Some(profile) = self.profile.as_mut().filter(|profile| profile.request == request) {
                     profile.details = Some(result);
@@ -4624,18 +4606,12 @@ impl App {
     // ---- keyboard ------------------------------------------------------
 
     fn on_key(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
-        if mods.alt() && self.auth == Auth::Ready && self.confirm.is_none()
+        if (mods.alt() || mods.control()) && self.auth == Auth::Ready && self.confirm.is_none()
             && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal | Mode::Read)
         {
             match normalize(key, physical, mods) {
-                Some(NKey::Alt('e')) => {
-                    self.show_emoji();
-                    return Task::none();
-                }
-                Some(NKey::Alt('i')) => {
-                    self.toggle_profile();
-                    return Task::none();
-                }
+                Some(NKey::Alt('e') | NKey::Ctrl('.')) => return self.act(Action::Emoji),
+                Some(NKey::Alt('i')) => return self.act(Action::Profile),
                 _ => {}
             }
         }
@@ -4760,28 +4736,28 @@ impl App {
             self.error("You can't write in this chat");
             return;
         }
+        if !self.sidebar_enabled {
+            self.error("Sidebar is off. Enable it with :sidebar on");
+            return;
+        }
+        self.reading = None;
+        self.pending.clear();
+        self.text_pending = TextPending::default();
+        self.viewer_focused = false;
         self.focus = Focus::Messages;
         self.mode = Mode::Insert;
-        self.show_emoji();
+        self.profile_open = false;
+        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
+            self.close_emoji();
+        }
+        self.sync_emoji();
         if let Some(picker) = &mut self.emoji {
             picker.focused = true;
         }
     }
 
-    fn show_emoji(&mut self) {
-        if !self.can_write_message() {
-            return;
-        }
-        self.profile_open = false;
-        self.emoji_enabled = true;
-        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
-            self.close_emoji();
-        }
-        self.sync_emoji();
-    }
-
     fn sync_emoji(&mut self) {
-        if self.emoji_enabled && !self.profile_open && self.can_write_message() {
+        if self.sidebar_enabled && !self.profile_open && self.can_write_message() {
             if self.emoji.is_none() {
                 self.emoji = Some(Picker::new(&self.recent_emoji));
                 self.scroll_messages();
@@ -4791,17 +4767,34 @@ impl App {
         }
     }
 
-    fn toggle_profile(&mut self) {
+    fn show_profile(&mut self) {
         if self.open.is_none() || self.auth != Auth::Ready {
             return;
         }
-        let show = !self.profile_visible();
-        self.profile_open = show;
-        if show {
+        if !self.sidebar_enabled {
+            self.error("Sidebar is off. Enable it with :sidebar on");
+            return;
+        }
+        if !self.profile_visible() {
+            self.profile_open = true;
+            self.pending.clear();
             self.close_emoji();
+            self.scroll_messages();
+        }
+    }
+
+    fn set_sidebar(&mut self, enabled: bool) {
+        if let Err(error) = config::save_sidebar(enabled) {
+            self.error(format!("Could not save sidebar setting: {error}"));
+            return;
+        }
+        self.sidebar_enabled = enabled;
+        if !enabled {
+            self.profile_open = false;
         }
         self.sync_emoji();
         self.scroll_messages();
+        self.info(if enabled { "Sidebar on" } else { "Sidebar off" });
     }
 
     fn sync_profile(&mut self) -> Task<Message> {
@@ -4842,13 +4835,6 @@ impl App {
         ])
     }
 
-    fn dismiss_emoji(&mut self) {
-        if self.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
-            self.emoji_enabled = false;
-        }
-        self.close_emoji();
-    }
-
     fn close_emoji(&mut self) {
         if self.emoji.take().is_some() {
             self.scroll_messages();
@@ -4865,7 +4851,7 @@ impl App {
     }
 
     /// Keys while the emoji panel has focus: h/j/k/l move, Enter inserts,
-    /// Tab switches groups, `/` searches by name, Esc closes.
+    /// Tab switches groups, `/` searches by name, Esc releases focus.
     fn key_emoji(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
         let rows = self.emoji_rows();
         let items: Vec<String> = self
@@ -4912,8 +4898,12 @@ impl App {
         };
         let mut pick = None;
         match nkey {
-            NKey::Esc | NKey::Ctrl('.') => {
-                self.dismiss_emoji();
+            NKey::Esc => {
+                if reacting {
+                    self.close_emoji();
+                } else {
+                    picker.focused = false;
+                }
                 return Task::none();
             }
             NKey::Char('h') | NKey::Left => picker.step(-1, 0, items.len(), rows),
@@ -5108,10 +5098,6 @@ impl App {
                 silent: true,
                 ..SendOptions::default()
             });
-        }
-        if self.auth == Auth::Ready && mods.control() && key.to_latin(physical) == Some('.') {
-            self.open_emoji();
-            return Task::none();
         }
         if self.auth == Auth::Ready
             && matches!(key, Key::Named(Named::ArrowUp))
@@ -5549,6 +5535,10 @@ impl App {
                 self.info("Cleaning the cache…");
                 return clean_cache(days);
             }
+            ("sidebar", None) => self.info(if self.sidebar_enabled { "Sidebar on" } else { "Sidebar off" }),
+            ("sidebar", Some("on")) => self.set_sidebar(true),
+            ("sidebar", Some("off")) => self.set_sidebar(false),
+            ("sidebar", Some(_)) => self.error("Usage: :sidebar [on|off]"),
             ("emoji", None) => {
                 self.open_emoji();
                 return Task::none();
@@ -5811,7 +5801,7 @@ impl App {
             }
             Action::Document { index, action } => self.document_action(index, action),
             Action::Profile => {
-                self.toggle_profile();
+                self.show_profile();
                 Task::none()
             }
             Action::React => match (self.open.as_ref().map(|o| o.id), self.focused_message().map(|m| m.id)) {

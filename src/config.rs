@@ -118,6 +118,28 @@ fn bionic_path() -> std::path::PathBuf {
     dirs().data_dir().join("bionic")
 }
 
+/// Chat sidebar visibility, enabled by default.
+pub fn load_sidebar() -> bool {
+    !sidebar_disabled_path().exists()
+}
+
+pub fn save_sidebar(enabled: bool) -> std::io::Result<()> {
+    let path = sidebar_disabled_path();
+    if enabled {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    } else {
+        std::fs::create_dir_all(dirs().data_dir())?;
+        std::fs::write(path, "")
+    }
+}
+
+fn sidebar_disabled_path() -> std::path::PathBuf {
+    dirs().data_dir().join("sidebar-disabled")
+}
+
 /// Where files downloaded from messages go: ~/Downloads.
 pub fn download_dir() -> std::path::PathBuf {
     let dirs = directories::UserDirs::new();

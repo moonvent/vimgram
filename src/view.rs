@@ -1187,7 +1187,7 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill),
-    ).on_press(Message::ToggleProfile).interaction(Interaction::Pointer))
+    ).on_press(Message::ShowProfile).interaction(Interaction::Pointer))
     .height(HEADER_H)
     .width(Length::Fill)
     .padding([0.0, MSG_PAD_X])
@@ -1270,7 +1270,7 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
     if app.can_write_message() {
         tabs = tabs.push(tab("Emoji", "Alt-e", !profile, Message::ShowEmoji));
     }
-    tabs = tabs.push(tab("Profile", "Alt-i", profile, Message::ToggleProfile));
+    tabs = tabs.push(tab("Profile", "Alt-i", profile, Message::ShowProfile));
     let width = (emoji_width(app.size, app.side_viewer()) - 1.0).max(0.0);
     Some(container(column![tabs, rule::horizontal(1), panel])
         .width(width)
@@ -2656,7 +2656,7 @@ fn compose(app: &App) -> Element<'_, Message> {
                 .align_y(Alignment::Center)
                 .style(move |t: &Theme| selection_style(t, open, true)),
         )
-        .on_press(Message::ToggleEmoji)
+        .on_press(Message::ShowEmoji)
         .interaction(Interaction::Pointer);
         line = line.push(button);
     }
