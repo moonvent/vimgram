@@ -47,9 +47,6 @@ const TO_LATEST: f32 = 40.0;
 /// Space between the newest message and the line above the compose field.
 const LIST_BOTTOM: f32 = 12.0;
 pub const MAX_COMPOSE_LINES: usize = 8;
-/// The 😀 button right of the compose line, and the space before it.
-const COMPOSE_BUTTON: f32 = 32.0;
-const COMPOSE_GAP: f32 = 8.0;
 pub const STICKER_SUGGESTIONS_ID: &str = "sticker-suggestions";
 pub const STICKER_SUGGESTION_CELL: f32 = 66.0;
 const STICKER_SUGGESTIONS_H: f32 = STICKER_SUGGESTION_CELL + 12.0;
@@ -140,10 +137,10 @@ fn emoji_width(size: Size, side: bool) -> f32 {
     EMOJI_W.min(pane_width(size, side).max(0.0) * 0.48)
 }
 
-/// Width of the compose text, between the pane's padding and the 😀 button.
+/// Width available for the compose text after padding and the sidebar.
 pub fn compose_text_width(size: Size, emoji: bool, side: bool) -> f32 {
     let panel = if emoji { emoji_width(size, side) } else { 0.0 };
-    pane_width(size, side) - 2.0 * MSG_PAD_X - COMPOSE_BUTTON - COMPOSE_GAP - panel
+    pane_width(size, side) - 2.0 * MSG_PAD_X - panel
 }
 
 /// Lines `text` takes wrapped at `width`. An estimate from an average
@@ -2645,22 +2642,7 @@ fn compose(app: &App) -> Element<'_, Message> {
         body = body.push(banner);
     }
     body = body.push(content);
-    let mut line = row![body].spacing(COMPOSE_GAP).align_y(Alignment::End);
-    if writable {
-        let open = app.emoji.is_some();
-        let button = mouse_area(
-            container(text("😀").size(18).font(EMOJI).line_height(1.0))
-                .width(COMPOSE_BUTTON)
-                .height(LINE_H)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |t: &Theme| selection_style(t, open, true)),
-        )
-        .on_press(Message::ShowEmoji)
-        .interaction(Interaction::Pointer);
-        line = line.push(button);
-    }
-    let field = container(line)
+    let field = container(body)
         .padding([10.0, MSG_PAD_X])
         .width(Length::Fill)
         .max_height(compose_height(&app.input, width, has_banner(app)))
