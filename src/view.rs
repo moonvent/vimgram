@@ -60,7 +60,12 @@ const STICKER_MAX: Size = Size::new(170.0, 170.0);
 const VOICE: Size = Size::new(380.0, 30.0);
 /// A music file: name line, progress, time line.
 const AUDIO: Size = Size::new(380.0, 48.0);
-const VOICE_BARS: usize = 48;
+/// The waveform of a voice message: its size, a bar's width and the
+/// distance from one bar to the next.
+const WAVE_W: f32 = 210.0;
+const WAVE_H: f32 = 22.0;
+const WAVE_BAR: f32 = 2.5;
+const WAVE_STEP: f32 = 4.0;
 const MEDIA_GAP: f32 = 4.0;
 /// Sender avatar next to messages.
 const MSG_AVATAR: f32 = 34.0;
@@ -1671,18 +1676,16 @@ fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> El
     .into()
 }
 
-/// Bars of the waveform, split into the played and the remaining part.
-fn waveform_bars(waveform: &[u8], progress: f64) -> (String, String) {
-    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let bars: String = (0..VOICE_BARS)
+/// Heights of the waveform's bars, 0 to 1: the loudest sample under each.
+fn wave_levels(waveform: &[u8], bars: usize) -> Vec<f32> {
+    let len = waveform.len();
+    (0..bars)
         .map(|i| {
-            let v = if waveform.is_empty() { 0 } else { waveform[i * waveform.len() / VOICE_BARS] };
-            BARS[(usize::from(v) * 7 / 31).min(7)]
+            let from = i * len / bars;
+            let to = ((i + 1) * len / bars).clamp(from + 1, len.max(1));
+            waveform.get(from..to).and_then(|s| s.iter().max()).map_or(0.0, |&v| f32::from(v.min(31)) / 31.0)
         })
-        .collect();
-    let split = ((progress.clamp(0.0, 1.0) * VOICE_BARS as f64).round() as usize).min(VOICE_BARS);
-    let at = bars.char_indices().nth(split).map_or(bars.len(), |(i, _)| i);
-    (bars[..at].to_owned(), bars[at..].to_owned())
+        .collect()
 }
 
 /// Blue dot of a voice or round video message nobody has played yet.
@@ -1721,18 +1724,96 @@ fn scrubber<'a>(app: &App, target: Option<(i64, usize)>, progress: f64, girth: f
         .into()
 }
 
-/// Waveform bars, each a click target: playing from there.
-fn waveform_row<'a>(msg_id: i64, item: usize, played: &str, rest: &str) -> Element<'a, Message> {
-    let total = (played.chars().count() + rest.chars().count()).max(1) as f64;
-    let bars = played.chars().map(|c| (c, true)).chain(rest.chars().map(|c| (c, false)));
-    Row::with_children(bars.enumerate().map(|(i, (c, done))| {
-        let bar = text(c.to_string()).size(14).style(if done { primary_text } else { muted_text });
-        mouse_area(bar)
-            .on_press(Message::SeekVoice { msg_id, item, fraction: i as f64 / total })
-            .interaction(Interaction::Pointer)
-            .into()
-    }))
-    .into()
+/// The waveform of a voice message, played part in the theme's color up
+/// to the exact position. A click or a drag plays from there.
+struct Wave<'a> {
+    msg_id: i64,
+    item: usize,
+    waveform: &'a [u8],
+    progress: f32,
+}
+
+impl Wave<'_> {
+    fn seek(&self, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Option<canvas::Action<Message>> {
+        let x = cursor.position()?.x - bounds.x;
+        let fraction = f64::from((x / bounds.width).clamp(0.0, 1.0));
+        Some(canvas::Action::publish(Message::SeekVoice { msg_id: self.msg_id, item: self.item, fraction }).and_capture())
+    }
+}
+
+impl canvas::Program<Message> for Wave<'_> {
+    /// Whether the mouse is held down on the waveform.
+    type State = bool;
+
+    fn update(
+        &self,
+        dragging: &mut bool,
+        event: &iced::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        use iced::mouse::{Button, Event as Mouse};
+        match event {
+            iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)) if cursor.is_over(bounds) => {
+                *dragging = true;
+                self.seek(bounds, cursor)
+            }
+            iced::Event::Mouse(Mouse::CursorMoved { .. }) if *dragging => self.seek(bounds, cursor),
+            iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)) if *dragging => {
+                *dragging = false;
+                Some(canvas::Action::capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _dragging: &bool,
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let h = bounds.height;
+        let count = ((bounds.width + WAVE_STEP - WAVE_BAR) / WAVE_STEP).floor().max(1.0) as usize;
+        let bars: Vec<canvas::Path> = wave_levels(self.waveform, count)
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                let bar_h = (level * h).max(WAVE_BAR);
+                let top = iced::Point::new(i as f32 * WAVE_STEP, (h - bar_h) / 2.0);
+                canvas::Path::rounded_rectangle(top, Size::new(WAVE_BAR, bar_h), (WAVE_BAR / 2.0).into())
+            })
+            .collect();
+        for bar in &bars {
+            frame.fill(bar, muted(theme).scale_alpha(0.7));
+        }
+        let played = self.progress.clamp(0.0, 1.0) * bounds.width;
+        if played > 0.0 {
+            let clip = iced::Rectangle::new(iced::Point::ORIGIN, Size::new(played, h));
+            frame.with_clip(clip, |frame| {
+                for bar in &bars {
+                    frame.fill(bar, theme.palette().primary);
+                }
+            });
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        dragging: &bool,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        if *dragging || cursor.is_over(bounds) {
+            iced::mouse::Interaction::Pointer
+        } else {
+            iced::mouse::Interaction::default()
+        }
+    }
 }
 
 fn voice_view<'a>(
@@ -1754,10 +1835,10 @@ fn voice_view<'a>(
         Some(None) => ("…", 0.0, "loading…".to_owned()),
         None => ("▶", 0.0, fmt_duration(duration)),
     };
-    let (played, rest) = waveform_bars(waveform, progress);
+    let wave = Wave { msg_id, item, waveform, progress: progress as f32 };
     let mut line = row![
         text(icon).size(16).style(primary_text),
-        waveform_row(msg_id, item, &played, &rest),
+        canvas(wave).width(WAVE_W).height(WAVE_H),
         text(time).size(12).style(muted_text),
     ]
     .spacing(10)
@@ -3137,12 +3218,10 @@ mod tests {
     }
 
     #[test]
-    fn waveform_split() {
-        let (played, rest) = waveform_bars(&[31; 10], 0.5);
-        assert_eq!(played.chars().count(), VOICE_BARS / 2);
-        assert_eq!(rest.chars().count(), VOICE_BARS / 2);
-        let (played, rest) = waveform_bars(&[], 1.0);
-        assert_eq!((played.chars().count(), rest.len()), (VOICE_BARS, 0));
+    fn wave_levels_take_the_loudest() {
+        assert_eq!(wave_levels(&[0, 31, 0, 0], 2), [1.0, 0.0]);
+        assert_eq!(wave_levels(&[31, 0], 4), [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(wave_levels(&[], 3), [0.0; 3]);
     }
 
     #[test]
