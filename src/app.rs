@@ -6200,13 +6200,17 @@ impl App {
     }
 
     fn finish_recording(&mut self) -> Task<Message> {
-        let chat_id = self.open.as_ref().map(|o| o.id);
-        let thread = self.open.as_ref().map_or(0, OpenChat::thread_root);
-        let (Some(recorder), Some(chat_id)) = (self.stop_recording(true), chat_id) else {
+        let (Some(recorder), Some(open)) = (self.stop_recording(true), self.open.as_ref()) else {
             return Task::none();
         };
+        let chat_id = open.id;
+        let mut options = SendOptions { thread: open.thread_root(), ..SendOptions::default() };
+        if let Compose::Reply(id) = self.compose {
+            options.reply_to = Some(id);
+            self.compose = Compose::New;
+        }
         self.info("Sending voice message…");
-        Task::perform(stop_and_send(chat_id, thread, recorder), Message::Done)
+        Task::perform(stop_and_send(chat_id, options, recorder), Message::Done)
     }
 
     fn yank(&mut self) -> Task<Message> {
@@ -6546,11 +6550,11 @@ impl App {
 }
 
 /// Finalizing the OGG file waits for the pipeline, so do it off the UI thread.
-async fn stop_and_send(chat_id: i64, thread: i64, recorder: Recorder) -> Result<(), String> {
+async fn stop_and_send(chat_id: i64, options: SendOptions, recorder: Recorder) -> Result<(), String> {
     let recording = tokio::task::spawn_blocking(move || recorder.stop())
         .await
         .map_err(|e| e.to_string())??;
-    tg::send_voice(chat_id, recording, SendOptions { thread, ..SendOptions::default() }).await
+    tg::send_voice(chat_id, recording, options).await
 }
 
 enum Edit {
