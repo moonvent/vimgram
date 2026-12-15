@@ -244,6 +244,10 @@ pub enum Message {
     /// Sidebar: focus emoji, show the profile, or pick an emoji.
     ShowEmoji,
     ShowProfile,
+    SupergroupMemberCount(i64, Option<i32>),
+    SelectProfileRow(ProfileRow),
+    OpenProfilePhotos,
+    ProfilePhotos { request: u64, advance: bool, result: Result<tg::ProfilePhotoPage, String> },
     ProfileDetails { request: u64, result: Result<tg::ProfileDetails, String> },
     ProfileHistory { request: u64, count: Option<i32>, first: Option<i32> },
     EmojiTab(usize),
@@ -467,8 +471,7 @@ pub struct Chat {
     writing: WritingPermissions,
     /// Order within each chat list the chat belongs to.
     positions: HashMap<ListKey, i64>,
-    /// File id of the small chat photo.
-    pub avatar: Option<i32>,
+    pub photo: Option<tg::ProfilePhoto>,
     /// What you were writing here, on any device.
     draft: tg::Draft,
 }
@@ -526,6 +529,10 @@ impl GroupWriting {
 }
 
 impl Chat {
+    pub fn avatar(&self) -> Option<i32> {
+        self.photo.map(|photo| photo.preview)
+    }
+
     fn set_position(&mut self, position: &ChatPosition) {
         let key = ListKey::from_tg(&position.list);
         if position.order == 0 {
@@ -550,8 +557,8 @@ impl Chat {
     }
 }
 
-fn avatar_of(photo: Option<&ChatPhotoInfo>) -> Option<i32> {
-    photo.map(|p| p.small.id)
+fn chat_photo(photo: Option<&ChatPhotoInfo>) -> Option<tg::ProfilePhoto> {
+    photo.map(|p| tg::ProfilePhoto { preview: p.small.id, full: p.big.id })
 }
 
 pub struct OpenChat {
@@ -922,6 +929,21 @@ pub struct ChatProfile {
     pub history: Option<(Option<i32>, Option<i32>)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRow {
+    Photo,
+    Field(&'static str),
+}
+
+pub struct ProfileGallery {
+    request: u64,
+    pub photos: Vec<tg::ProfilePhoto>,
+    pub index: usize,
+    pub loading: bool,
+    pub error: bool,
+    pub next: Option<tg::ProfilePhotoCursor>,
+}
+
 struct OnlineObservation {
     at: i64,
     was_recently: bool,
@@ -978,6 +1000,7 @@ pub struct App {
     memberships: HashMap<i64, Membership>,
     basic_group_writing: HashMap<i64, GroupWriting>,
     supergroup_writing: HashMap<i64, GroupWriting>,
+    member_counts: HashMap<tg::ProfileTarget, i32>,
     ready_secret_chats: HashSet<i32>,
     /// Supergroups holding the comments of a channel, by supergroup id.
     discussions: HashSet<i64>,
@@ -1099,6 +1122,8 @@ pub struct App {
     profile_open: bool,
     pub profile: Option<ChatProfile>,
     profile_request: u64,
+    pub profile_row: Option<ProfileRow>,
+    pub profile_gallery: Option<ProfileGallery>,
     supergroup_usernames: HashMap<i64, String>,
     pub recent_emoji: Vec<String>,
     pub sticker_suggestions: Option<StickerSuggestions>,
@@ -1203,6 +1228,7 @@ impl App {
             memberships: HashMap::new(),
             basic_group_writing: HashMap::new(),
             supergroup_writing: HashMap::new(),
+            member_counts: HashMap::new(),
             ready_secret_chats: HashSet::new(),
             discussions: HashSet::new(),
             archive,
@@ -1280,6 +1306,8 @@ impl App {
             profile_open: false,
             profile: None,
             profile_request: 0,
+            profile_row: None,
+            profile_gallery: None,
             supergroup_usernames: HashMap::new(),
             recent_emoji: emoji::load_recent(),
             sticker_suggestions: None,
@@ -1412,7 +1440,7 @@ impl App {
     pub fn sender_avatar(&self, sender: Sender) -> Option<i32> {
         match sender {
             Sender::User(id) => self.users.get(&id)?.avatar,
-            Sender::Chat(id) => self.chats.get(&id)?.avatar,
+            Sender::Chat(id) => self.chats.get(&id)?.avatar(),
         }
     }
 
@@ -1440,6 +1468,10 @@ impl App {
             ChatType::Supergroup(group) => self.supergroup_usernames.get(&group.supergroup_id).map(String::as_str),
             _ => self.chat_user(chat_id)?.username.as_deref(),
         }
+    }
+
+    pub fn chat_member_count(&self, chat: &Chat) -> Option<i32> {
+        self.member_counts.get(&tg::ProfileTarget::from(&chat.source)).copied()
     }
 
     pub fn profile_visible(&self) -> bool {
@@ -1613,7 +1645,7 @@ impl App {
             _ => chat.title.clone(),
         };
         let body = notify::preview(&msg.summary());
-        let (chat_id, avatar, msg_id) = (chat.id, chat.avatar, msg.id);
+        let (chat_id, avatar, msg_id) = (chat.id, chat.avatar(), msg.id);
         // Mark the window urgent too, so the compositor highlights its
         // workspace (waybar paints it red) until the window is focused.
         let attention = match self.window {
@@ -1800,6 +1832,7 @@ impl App {
             || matches!(self.compose, Compose::Edit(_))
             || !self.attachments.is_empty()
             || self.emoji.as_ref().is_some_and(|p| p.react.is_some())
+            || self.profile_row.is_some()
             || self.viewer_keys()
             || !self.can_write_message()
             || !self.writing_permissions().stickers
@@ -2416,6 +2449,21 @@ impl App {
             }
             Message::ShowEmoji => self.act(Action::Emoji),
             Message::ShowProfile => self.act(Action::Profile),
+            Message::SupergroupMemberCount(id, count) => {
+                if let Some(count) = count.filter(|count| *count > 0) {
+                    self.member_counts.entry(tg::ProfileTarget::Supergroup(id)).or_insert(count);
+                }
+                Task::none()
+            }
+            Message::SelectProfileRow(row) => {
+                if self.profile_visible() {
+                    self.profile_row = Some(row);
+                    self.viewer_focused = false;
+                }
+                Task::none()
+            }
+            Message::OpenProfilePhotos => self.open_profile_photos(),
+            Message::ProfilePhotos { request, advance, result } => self.on_profile_photos(request, advance, result),
             Message::ProfileDetails { request, result } => {
                 if let Some(profile) = self.profile.as_mut().filter(|profile| profile.request == request) {
                     profile.details = Some(result);
@@ -2498,14 +2546,17 @@ impl App {
             }
             Message::Paste(text) => self.on_paste(text),
             Message::ClickFolder(index) => {
+                self.unfocus_sidebar();
                 self.viewer_focused = false;
                 self.switch_folder(index)
             }
             Message::FocusViewer => {
+                self.unfocus_sidebar();
                 self.viewer_focused = true;
                 Task::none()
             }
             Message::ClickChat(id) => {
+                self.unfocus_sidebar();
                 self.viewer_focused = false;
                 self.selected = Some(id);
                 self.hit = None;
@@ -2514,6 +2565,7 @@ impl App {
             }
             Message::ClickCompose => self.focus_compose(),
             Message::ClickHit(i) => {
+                self.unfocus_sidebar();
                 self.viewer_focused = false;
                 self.hit = Some(i);
                 self.focus = Focus::Chats;
@@ -2666,7 +2718,7 @@ impl App {
                     source: c.r#type,
                     writing: WritingPermissions::of(&c.permissions),
                     positions: HashMap::new(),
-                    avatar: avatar_of(c.photo.as_ref()),
+                    photo: chat_photo(c.photo.as_ref()),
                     draft: tg::Draft::of(c.draft_message.as_ref()),
                 };
                 for p in &c.positions {
@@ -2693,7 +2745,7 @@ impl App {
             }
             Update::ChatPhoto(u) => {
                 if let Some(chat) = self.chats.get_mut(&u.chat_id) {
-                    chat.avatar = avatar_of(u.photo.as_ref());
+                    chat.photo = chat_photo(u.photo.as_ref());
                 }
             }
             Update::ChatPosition(u) => {
@@ -2796,6 +2848,9 @@ impl App {
                 self.users.insert(u.user.id, user);
             }
             Update::Supergroup(u) => {
+                if u.supergroup.member_count > 0 {
+                    self.member_counts.insert(tg::ProfileTarget::Supergroup(u.supergroup.id), u.supergroup.member_count);
+                }
                 if let Some(username) = tg::primary_username(u.supergroup.usernames.as_ref()) {
                     self.supergroup_usernames.insert(u.supergroup.id, username);
                 } else {
@@ -2813,12 +2868,18 @@ impl App {
             }
             Update::BasicGroup(u) => {
                 let group = u.basic_group;
+                self.member_counts.insert(tg::ProfileTarget::BasicGroup(group.id), group.member_count);
                 let rights = if group.is_active {
                     GroupWriting::of(&group.status, false, false)
                 } else {
                     GroupWriting::Denied
                 };
                 self.basic_group_writing.insert(group.id, rights);
+            }
+            Update::SupergroupFullInfo(u) => {
+                if u.supergroup_full_info.member_count > 0 {
+                    self.member_counts.insert(tg::ProfileTarget::Supergroup(u.supergroup_id), u.supergroup_full_info.member_count);
+                }
             }
             Update::SecretChat(u) => {
                 let secret = u.secret_chat;
@@ -3693,7 +3754,7 @@ impl App {
             .chain(hits)
             .skip(self.chat_top)
             .take(view::chat_rows(self.size))
-            .filter_map(|id| self.chats.get(id)?.avatar)
+            .filter_map(|id| self.chats.get(id)?.avatar())
             .map(|file| (file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR))
             .collect();
 
@@ -3707,9 +3768,6 @@ impl App {
             && let Some(shown) = self.on_screen()
         {
             let (width, _) = self.viewport();
-            if let Some(file) = self.chats.get(&open.id).and_then(|c| c.avatar) {
-                wanted.push((file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
-            }
             // And the ones next to the screen, about to scroll onto it.
             let around = shown.start.saturating_sub(1)..(shown.end + 1).min(open.msgs.len());
             for msg in &open.msgs[around] {
@@ -3731,6 +3789,9 @@ impl App {
                 }));
             }
         }
+        if let Some(file) = self.open.as_ref().and_then(|open| self.chats.get(&open.id)).and_then(Chat::avatar) {
+            wanted.push((file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
+        }
         emoji_ids.sort_unstable();
         emoji_ids.dedup();
         let mut unknown_emoji = Vec::new();
@@ -3748,6 +3809,10 @@ impl App {
         }
         if let Some(Media::Photo { full, .. }) = self.viewer_media() {
             wanted.push((full.id, Kind::Image, Size::ZERO, media::PRIORITY_VIEWER));
+        }
+        if let Some(photo) = self.profile_gallery.as_ref().and_then(|gallery| gallery.photos.get(gallery.index)) {
+            wanted.push((photo.full, Kind::Image, Size::ZERO, media::PRIORITY_VIEWER));
+            wanted.push((photo.preview, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
         }
         if let Some(suggestions) = &self.sticker_suggestions {
             for sticker in &suggestions.items {
@@ -3827,6 +3892,14 @@ impl App {
             tag: None,
             result,
         }));
+        if let Some(chat) = self.chats.get(&id)
+            && self.chat_member_count(chat).is_none()
+            && let Some(group) = ChatKind::supergroup(&chat.source)
+        {
+            tasks.push(Task::perform(tg::supergroup_full_info(group), move |result| {
+                Message::SupergroupMemberCount(group, result.ok().map(|info| info.member_count))
+            }));
+        }
         tasks.push(Self::load_pinned(id));
         self.stop_glide();
         tasks.push(match at {
@@ -3845,6 +3918,8 @@ impl App {
         self.sticker_suggestions = None;
         self.draft_chat = open.thread.is_none().then_some(id);
         self.open = Some(open);
+        self.profile_row = None;
+        self.profile_gallery = None;
         self.end_selection();
         self.close_viewer();
         self.compose = Compose::New;
@@ -4606,6 +4681,9 @@ impl App {
     // ---- keyboard ------------------------------------------------------
 
     fn on_key(&mut self, key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Task<Message> {
+        if self.profile_gallery.is_some() {
+            return self.key_profile_gallery(normalize(key, physical, mods));
+        }
         if (mods.alt() || mods.control()) && self.auth == Auth::Ready && self.confirm.is_none()
             && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal | Mode::Read)
         {
@@ -4614,6 +4692,9 @@ impl App {
                 Some(NKey::Alt('i')) => return self.act(Action::Profile),
                 _ => {}
             }
+        }
+        if self.profile_row.is_some() && self.profile_visible() && self.confirm.is_none() {
+            return self.key_profile(normalize(key, physical, mods));
         }
         let emoji_focused = self.emoji.as_ref().is_some_and(|picker| picker.focused);
         if self.mode == Mode::Insert && !emoji_focused && mods.is_empty()
@@ -4699,10 +4780,8 @@ impl App {
         view::emoji_rows(self)
     }
 
-    fn focus_compose(&mut self) -> Task<Message> {
-        if !self.can_focus_compose() {
-            return Task::none();
-        }
+    fn unfocus_sidebar(&mut self) {
+        self.profile_row = None;
         if let Some(picker) = &mut self.emoji {
             if picker.react.is_some() {
                 self.close_emoji();
@@ -4710,6 +4789,13 @@ impl App {
                 picker.focused = false;
                 picker.searching = false;
             }
+        }
+    }
+
+    fn focus_compose(&mut self) -> Task<Message> {
+        self.unfocus_sidebar();
+        if !self.can_focus_compose() {
+            return Task::none();
         }
         self.viewer_focused = false;
         if self.forward.is_none() {
@@ -4747,6 +4833,7 @@ impl App {
         self.focus = Focus::Messages;
         self.mode = Mode::Insert;
         self.profile_open = false;
+        self.profile_row = None;
         if self.emoji.as_ref().is_some_and(|picker| picker.react.is_some()) {
             self.close_emoji();
         }
@@ -4767,13 +4854,19 @@ impl App {
         }
     }
 
-    fn show_profile(&mut self) {
+    fn show_profile(&mut self) -> Task<Message> {
         if self.open.is_none() || self.auth != Auth::Ready {
-            return;
+            return Task::none();
         }
         if !self.sidebar_enabled {
             self.error("Sidebar is off. Enable it with :sidebar on");
-            return;
+            return Task::none();
+        }
+        if self.confirm.is_some() || !matches!(self.mode, Mode::Normal | Mode::Insert | Mode::Text | Mode::Read) {
+            return Task::none();
+        }
+        if self.viewer.is_some() && !self.viewer_side {
+            self.close_viewer();
         }
         if !self.profile_visible() {
             self.profile_open = true;
@@ -4781,6 +4874,128 @@ impl App {
             self.close_emoji();
             self.scroll_messages();
         }
+        self.viewer_focused = false;
+        self.pending.clear();
+        let row = *self.profile_row.get_or_insert(ProfileRow::Photo);
+        view::reveal_profile_row(row)
+    }
+
+    fn key_profile(&mut self, key: Option<NKey>) -> Task<Message> {
+        match key {
+            Some(NKey::Esc | NKey::Tab) => {
+                self.profile_row = None;
+                self.status = None;
+            }
+            Some(NKey::Char('o')) => return self.open_profile_photos(),
+            Some(NKey::Enter) if self.profile_row == Some(ProfileRow::Photo) => return self.open_profile_photos(),
+            Some(NKey::Char('y') | NKey::Ctrl('c') | NKey::Enter) => {
+                if let Some(ProfileRow::Field(selected)) = self.profile_row
+                    && let Some((_, Ok(value))) = view::profile_fields(self).into_iter().find(|(label, _)| *label == selected)
+                {
+                    self.info("Copied to clipboard");
+                    return iced::clipboard::write(value);
+                }
+            }
+            Some(key @ (NKey::Char('j' | 'k') | NKey::Down | NKey::Up)) => {
+                let mut rows = vec![ProfileRow::Photo];
+                rows.extend(view::profile_fields(self).into_iter().filter_map(|(label, value)| {
+                    value.is_ok().then_some(ProfileRow::Field(label))
+                }));
+                let index = rows.iter().position(|row| Some(*row) == self.profile_row).unwrap_or(0);
+                let next = if matches!(key, NKey::Char('j') | NKey::Down) {
+                    (index + 1).min(rows.len() - 1)
+                } else {
+                    index.saturating_sub(1)
+                };
+                self.profile_row = Some(rows[next]);
+                self.status = None;
+                return view::reveal_profile_row(rows[next]);
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn open_profile_photos(&mut self) -> Task<Message> {
+        let Some(chat) = self.open.as_ref().and_then(|open| self.chats.get(&open.id)).filter(|_| self.profile_visible()) else {
+            return Task::none();
+        };
+        let cursor = match tg::ProfileTarget::from(&chat.source) {
+            tg::ProfileTarget::User(id) => tg::ProfilePhotoCursor::User { id, offset: 0 },
+            _ => tg::ProfilePhotoCursor::Chat { id: chat.id, from_message: 0 },
+        };
+        self.profile_request = self.profile_request.wrapping_add(1);
+        self.profile_row = Some(ProfileRow::Photo);
+        self.status = None;
+        self.profile_gallery = Some(ProfileGallery {
+            request: self.profile_request,
+            photos: chat.photo.into_iter().collect(),
+            index: 0,
+            loading: false,
+            error: false,
+            next: Some(cursor),
+        });
+        self.load_profile_photos(false)
+    }
+
+    fn load_profile_photos(&mut self, advance: bool) -> Task<Message> {
+        let Some(gallery) = self.profile_gallery.as_mut().filter(|gallery| !gallery.loading) else {
+            return Task::none();
+        };
+        let Some(cursor) = gallery.next else {
+            return Task::none();
+        };
+        gallery.loading = true;
+        gallery.error = false;
+        let request = gallery.request;
+        Task::perform(tg::profile_photos(cursor), move |result| Message::ProfilePhotos { request, advance, result })
+    }
+
+    fn on_profile_photos(&mut self, request: u64, advance: bool, result: Result<tg::ProfilePhotoPage, String>) -> Task<Message> {
+        let Some(gallery) = self.profile_gallery.as_mut().filter(|gallery| gallery.request == request) else {
+            return Task::none();
+        };
+        gallery.loading = false;
+        let Ok(page) = result else {
+            gallery.error = true;
+            return Task::none();
+        };
+        let previous_len = gallery.photos.len();
+        gallery.next = page.next;
+        for photo in page.photos {
+            if !gallery.photos.iter().any(|existing| existing.same_photo(photo)) {
+                gallery.photos.push(photo);
+            }
+        }
+        if advance && gallery.photos.len() > previous_len && gallery.index + 1 == previous_len {
+            gallery.index += 1;
+        }
+        if gallery.photos.len() == previous_len && (advance || previous_len == 0) {
+            return self.load_profile_photos(advance);
+        }
+        Task::none()
+    }
+
+    fn key_profile_gallery(&mut self, key: Option<NKey>) -> Task<Message> {
+        let Some(gallery) = &mut self.profile_gallery else {
+            return Task::none();
+        };
+        match key {
+            Some(NKey::Esc | NKey::Alt('i')) => {
+                self.profile_gallery = None;
+                return view::reveal_profile_row(ProfileRow::Photo);
+            }
+            Some(NKey::Char('k' | 'h') | NKey::Up | NKey::Left) => gallery.index = gallery.index.saturating_sub(1),
+            Some(NKey::Char('j' | 'l') | NKey::Down | NKey::Right) => {
+                if gallery.index + 1 < gallery.photos.len() {
+                    gallery.index += 1;
+                } else {
+                    return self.load_profile_photos(true);
+                }
+            }
+            _ => {}
+        }
+        Task::none()
     }
 
     fn set_sidebar(&mut self, enabled: bool) {
@@ -4791,6 +5006,7 @@ impl App {
         self.sidebar_enabled = enabled;
         if !enabled {
             self.profile_open = false;
+            self.profile_row = None;
         }
         self.sync_emoji();
         self.scroll_messages();
@@ -4800,6 +5016,8 @@ impl App {
     fn sync_profile(&mut self) -> Task<Message> {
         let Some(open) = self.open.as_ref().filter(|_| self.profile_open && self.auth == Auth::Ready) else {
             self.profile = None;
+            self.profile_row = None;
+            self.profile_gallery = None;
             return Task::none();
         };
         let chat_id = open.id;
@@ -5800,10 +6018,7 @@ impl App {
                 Task::none()
             }
             Action::Document { index, action } => self.document_action(index, action),
-            Action::Profile => {
-                self.show_profile();
-                Task::none()
-            }
+            Action::Profile => self.show_profile(),
             Action::React => match (self.open.as_ref().map(|o| o.id), self.focused_message().map(|m| m.id)) {
                 (Some(chat_id), Some(msg_id)) => {
                     Task::perform(tg::available_reactions(chat_id, msg_id), move |result| Message::Reactions {
@@ -6244,6 +6459,7 @@ impl App {
         {
             open.cursor = i;
             self.focus = Focus::Messages;
+            self.unfocus_sidebar();
             self.viewer_focused = false;
             self.scroll_messages();
         }

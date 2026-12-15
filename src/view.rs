@@ -2,6 +2,7 @@
 //! so thousands of chats or messages cost nothing extra per frame.
 
 use chrono::{DateTime, Local};
+use iced::advanced::widget::{Id, Operation, operate, operation::{Outcome, Scrollable, scrollable as scroll_operation}};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -9,10 +10,10 @@ use iced::widget::{
     slider, space, span, stack, text, tooltip,
 };
 use iced::mouse::Interaction;
-use iced::{Alignment, Color, ContentFit, Element, Font, Length, Size, Theme, font};
+use iced::{Alignment, Color, ContentFit, Element, Font, Length, Rectangle, Size, Task, Theme, Vector, font};
 use iced_video_player::VideoPlayer;
 
-use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, SPOILER_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
+use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, SPOILER_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
 use crate::config;
 use crate::emoji::{self, Picker};
 use crate::feed::Feed;
@@ -437,6 +438,8 @@ fn list_item<'a>(app: &'a App, msgs: &'a [Msg], i: usize, selected: bool, width:
 pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
     let body: Element<_> = if app.auth != Auth::Ready {
         auth_screen(app)
+    } else if let Some(gallery) = &app.profile_gallery {
+        profile_gallery(app, gallery)
     } else if let Some(viewer) = media_viewer(app).filter(|_| !app.viewer_side) {
         viewer
     } else {
@@ -865,7 +868,7 @@ fn initials(title: &str) -> String {
 }
 
 fn avatar<'a>(app: &'a App, chat: &'a Chat) -> Element<'a, Message> {
-    avatar_image(app, chat.avatar, chat.id, &chat.title, AVATAR)
+    avatar_image(app, chat.avatar(), chat.id, &chat.title, AVATAR)
 }
 
 /// Round photo, or colored initials while there is none.
@@ -967,7 +970,7 @@ fn hit_row<'a>(app: &'a App, m: &'a Msg, i: usize, selected: bool, focused: bool
     .align_y(Alignment::Center);
     let sender = chat.is_some_and(|c| c.kind == ChatKind::Group).then(|| app.sender_name(m.sender));
     let preview = emoji_text(&preview_of(m, sender));
-    let avatar = avatar_image(app, chat.and_then(|c| c.avatar), m.chat_id, title, AVATAR);
+    let avatar = avatar_image(app, chat.and_then(Chat::avatar), m.chat_id, title, AVATAR);
     list_row(avatar, title_line, preview, None, selected, focused, Message::ClickHit(i))
 }
 
@@ -1026,6 +1029,14 @@ fn selection_style(t: &Theme, selected: bool, focused: bool) -> container::Style
         border: iced::border::width(width).color(accent.scale_alpha(outline)).rounded(4),
         ..Default::default()
     }
+}
+
+fn sidebar_selection_style(theme: &Theme, selected: bool, focused: bool) -> container::Style {
+    let mut style = selection_style(theme, selected, focused);
+    if !focused {
+        style.border.width = 0.0;
+    }
+    style
 }
 
 /// The message under the cursor: a neutral lift with a solid accent
@@ -1146,6 +1157,14 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         (Some(total), None) => details.push((format!("{} messages", fmt_count(total)), &[])),
         (None, _) => {}
     }
+    if thread.is_none()
+        && let Some(chat) = chat
+        && let Some(count) = app.chat_member_count(chat)
+    {
+        let label = if chat.kind == ChatKind::Channel { "subscriber" } else { "member" };
+        let suffix = if count == 1 { "" } else { "s" };
+        details.push((format!("{} {label}{suffix}", fmt_count(count)), &[]));
+    }
     let activity = fmt_activity(app, open.id);
     if let Some(activity) = &activity {
         details.push((activity.clone(), &[]));
@@ -1171,7 +1190,7 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
     }
     let online = app.presence(open.id) == Some(Presence::Online) || activity.is_some();
     let header_avatar = match chat {
-        Some(chat) => avatar_image(app, chat.avatar, chat.id, &chat.title, HEADER_AVATAR),
+        Some(chat) => avatar_image(app, chat.avatar(), chat.id, &chat.title, HEADER_AVATAR),
         None => space::horizontal().width(HEADER_AVATAR).into(),
     };
     let header = container(mouse_area(
@@ -1250,7 +1269,7 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
         emoji_panel(app, picker)
     };
 
-    let tab = |label, key, selected, message| {
+    let tab = |label, key, selected, focused, message| {
         let caption = column![
             text(label).size(13).line_height(1.0).wrapping(Wrapping::None),
             text(key).size(11).line_height(1.0).wrapping(Wrapping::None).style(muted_text),
@@ -1262,7 +1281,7 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
                 .height(SIDEBAR_TABS_H)
                 .center_x(Length::Fill)
                 .align_y(Alignment::Center)
-                .style(move |theme| selection_style(theme, selected, true))
+                .style(move |theme| sidebar_selection_style(theme, selected, focused))
                 .clip(true),
         )
         .on_press(message)
@@ -1270,15 +1289,140 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
     };
     let mut tabs = row![].spacing(2);
     if app.can_write_message() {
-        tabs = tabs.push(tab("Emoji", "Alt-e", !profile, Message::ShowEmoji));
+        let focused = app.emoji.as_ref().is_some_and(|picker| picker.focused);
+        tabs = tabs.push(tab("Emoji", "Alt-e", !profile, focused, Message::ShowEmoji));
     }
-    tabs = tabs.push(tab("Profile", "Alt-i", profile, Message::ShowProfile));
+    tabs = tabs.push(tab("Profile", "Alt-i", profile, app.profile_row.is_some(), Message::ShowProfile));
     let width = (emoji_width(app.size, app.side_viewer()) - 1.0).max(0.0);
     Some(container(column![tabs, rule::horizontal(1), panel])
         .width(width)
         .height(Length::Fill)
         .clip(true)
         .into())
+}
+
+const PROFILE_SCROLL: &str = "profile-scroll";
+
+fn profile_row_id(row: ProfileRow) -> Id {
+    match row {
+        ProfileRow::Photo => Id::new("profile-photo"),
+        ProfileRow::Field(label) => Id::from(format!("profile-field-{label}")),
+    }
+}
+
+pub fn reveal_profile_row(row: ProfileRow) -> Task<Message> {
+    operate(RevealProfileRow { row: profile_row_id(row), viewport: None, bounds: None })
+}
+
+struct RevealProfileRow {
+    row: Id,
+    viewport: Option<(Rectangle, f32)>,
+    bounds: Option<Rectangle>,
+}
+
+impl Operation<Message> for RevealProfileRow {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.row) {
+            self.bounds = Some(bounds);
+        }
+    }
+
+    fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle, translation: Vector, _: &mut dyn Scrollable) {
+        if id == Some(&Id::new(PROFILE_SCROLL)) {
+            self.viewport = Some((bounds, translation.y));
+        }
+    }
+
+    fn finish(&self) -> Outcome<Message> {
+        let (Some(row), Some((viewport, scroll))) = (self.bounds, self.viewport) else {
+            return Outcome::None;
+        };
+        let top = row.y - (viewport.y + scroll);
+        let bottom = top + row.height - viewport.height;
+        let y = if top < 0.0 || row.height > viewport.height { top } else { bottom.max(0.0) };
+        if y.abs() < 1.0 {
+            return Outcome::None;
+        }
+        Outcome::Chain(Box::new(scroll_operation::scroll_by(
+            Id::new(PROFILE_SCROLL),
+            scroll_operation::AbsoluteOffset { x: 0.0, y },
+        )))
+    }
+}
+
+pub fn profile_fields(app: &App) -> Vec<(&'static str, Result<String, &'static str>)> {
+    let Some(open) = &app.open else { return Vec::new() };
+    let Some(chat) = app.chats.get(&open.id) else { return Vec::new() };
+    let user = app.chat_user(open.id);
+    let title = user.map(|user| user.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&chat.title);
+    let mut fields = vec![("Name", Ok(title.to_owned()))];
+    if let Some(username) = app.chat_username(open.id) {
+        fields.push(("Username", Ok(format!("@{username}"))));
+    }
+    if let Some(phone) = user.map(|user| &user.phone).filter(|phone| !phone.is_empty()) {
+        fields.push(("Phone", Ok(format!("+{}", phone.trim_start_matches('+')))));
+    }
+    if let Some(user) = user {
+        if user.deleted {
+            fields.push(("Status", Ok("Deleted account".into())));
+        } else if user.bot {
+            fields.push(("Status", Ok("Bot".into())));
+        } else if user.presence == Presence::Online {
+            fields.push(("Status", Ok("Online".into())));
+        } else {
+            let last_seen = match user.presence {
+                Presence::Offline(at) if at > 0 => Ok(fmt_datetime(at)),
+                Presence::Recently => Ok("Recently".into()),
+                Presence::LastWeek => Ok("Within a week".into()),
+                Presence::LastMonth => Ok("Within a month".into()),
+                _ => Err("Unavailable"),
+            };
+            if matches!(user.presence, Presence::Offline(at) if at > 0) {
+                fields.push(("Status", Ok("Offline".into())));
+            }
+            fields.push(("Last seen", last_seen));
+            if user.presence == Presence::Recently
+                && let Some(at) = app.last_online_observation(open.id)
+            {
+                fields.push(("Last observed online", Ok(fmt_full_date(at))));
+            }
+        }
+    }
+    let profile = app.profile.as_ref();
+    match profile.and_then(|profile| profile.details.as_ref()) {
+        Some(Ok(details)) => {
+            if !details.description.trim().is_empty() {
+                fields.push(("About", Ok(details.description.clone())));
+            }
+            if let Some(hours) = &details.hours
+                && !hours.opening_hours.is_empty()
+            {
+                fields.push(("Business hours", Ok(business_hours(hours))));
+            }
+        }
+        Some(Err(_)) => fields.push(("", Err("Profile details unavailable"))),
+        None => fields.push(("", Err("Loading profile…"))),
+    }
+    let history = profile.and_then(|profile| profile.history);
+    let live_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
+    let count = live_count.or(history.and_then(|(count, _)| count));
+    let missing = if history.is_none() { "Loading…" } else { "Unavailable" };
+    fields.push(("Messages", count.map(fmt_count).ok_or(missing)));
+    if let Some(count) = app.chat_member_count(chat) {
+        let label = if chat.kind == ChatKind::Channel { "Subscribers" } else { "Members" };
+        fields.push((label, Ok(fmt_count(count))));
+    }
+    let date = match history.and_then(|(_, first)| first) {
+        Some(first) => Ok(fmt_datetime(first)),
+        None if count == Some(0) => Err("No messages"),
+        None => Err(missing),
+    };
+    fields.push(("First message", date));
+    fields
 }
 
 fn profile_value<'a>(label: &'static str, value: &str) -> Element<'a, Message> {
@@ -1290,91 +1434,59 @@ fn profile_value<'a>(label: &'static str, value: &str) -> Element<'a, Message> {
     .into()
 }
 
+fn profile_item<'a>(app: &App, row: ProfileRow, content: Element<'a, Message>, press: Message) -> Element<'a, Message> {
+    let selected = app.profile_row == Some(row);
+    let field = container(content)
+        .id(profile_row_id(row))
+        .width(Length::Fill)
+        .padding([5, 6])
+        .style(move |theme| selection_style(theme, selected, true));
+    mouse_area(field).on_press(press).interaction(Interaction::Pointer).into()
+}
+
 fn profile_panel<'a>(app: &'a App, open: &'a OpenChat) -> Element<'a, Message> {
     let Some(chat) = app.chats.get(&open.id) else {
         return center(text("Loading profile…").size(13)).into();
     };
-    let user = app.chat_user(open.id);
-    let title = user.map(|user| user.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&chat.title);
-    let mut name = row![emoji_text(title).size(18).wrapping(Wrapping::WordOrGlyph)]
-        .spacing(6)
-        .align_y(Alignment::Center);
-    if let Some(id) = user.and_then(tg::User::status_emoji)
-        && let Some(icon) = app.custom_emoji.get(&id).and_then(|sticker| custom_emoji_image(app, sticker))
-    {
-        name = name.push(image(icon).width(REACTION_EMOJI).height(REACTION_EMOJI));
-    }
-    let mut body = column![name].spacing(12);
-    if let Some(username) = app.chat_username(open.id) {
-        body = body.push(profile_value("Username", &format!("@{username}")));
-    }
-    if let Some(phone) = user.map(|user| &user.phone).filter(|phone| !phone.is_empty()) {
-        let number = format!("+{}", phone.trim_start_matches('+'));
-        let tip = container(text(number).size(14)).padding([6, 8]).style(container::bordered_box);
-        let hidden = mouse_area(profile_value("Phone", "••• ••• ••••")).interaction(Interaction::Help);
-        body = body.push(tooltip(hidden, tip, tooltip::Position::FollowCursor));
-    }
-
-    if let Some(user) = user {
-        if user.deleted {
-            body = body.push(profile_value("Status", "Deleted account"));
-        } else if user.bot {
-            body = body.push(profile_value("Status", "Bot"));
-        } else if user.presence == Presence::Online {
-            body = body.push(profile_value("Status", "Online"));
-        } else {
-            let last_seen = match user.presence {
-                Presence::Offline(at) if at > 0 => fmt_datetime(at),
-                Presence::Recently => "Recently".into(),
-                Presence::LastWeek => "Within a week".into(),
-                Presence::LastMonth => "Within a month".into(),
-                _ => "Unavailable".into(),
-            };
-            if matches!(user.presence, Presence::Offline(at) if at > 0) {
-                body = body.push(profile_value("Status", "Offline"));
+    let avatar = row![
+        avatar_image(app, chat.avatar(), chat.id, &chat.title, 64.0),
+        text("Profile photos").size(14),
+    ].spacing(10).align_y(Alignment::Center);
+    let photo = profile_item(app, ProfileRow::Photo, avatar.into(), Message::OpenProfilePhotos);
+    let mut body = column![photo].spacing(3);
+    for (label, value) in profile_fields(app) {
+        let field = match (label, value) {
+            ("", Err(status)) => container(text(status).size(12).style(muted_text)).padding([5, 6]).into(),
+            (label, Err(status)) => container(profile_value(label, status)).padding([5, 6]).into(),
+            (label, Ok(value)) => {
+                let content = match label {
+                    "Name" => {
+                        let mut name = row![emoji_text(&value).size(18).wrapping(Wrapping::WordOrGlyph)]
+                            .spacing(6)
+                            .align_y(Alignment::Center);
+                        if let Some(id) = app.chat_user(open.id).and_then(tg::User::status_emoji)
+                            && let Some(icon) = app.custom_emoji.get(&id).and_then(|sticker| custom_emoji_image(app, sticker))
+                        {
+                            name = name.push(image(icon).width(REACTION_EMOJI).height(REACTION_EMOJI));
+                        }
+                        name.into()
+                    }
+                    "Phone" => {
+                        let tip = container(text(value).size(14)).padding([6, 8]).style(container::bordered_box);
+                        tooltip(profile_value(label, "••• ••• ••••"), tip, tooltip::Position::FollowCursor).into()
+                    }
+                    _ => profile_value(label, &value),
+                };
+                let row = ProfileRow::Field(label);
+                profile_item(app, row, content, Message::SelectProfileRow(row))
             }
-            body = body.push(profile_value("Last seen", &last_seen));
-            if user.presence == Presence::Recently
-                && let Some(at) = app.last_online_observation(open.id)
-            {
-                body = body.push(profile_value("Last observed online", &fmt_full_date(at)));
-            }
-        }
+        };
+        body = body.push(field);
     }
-
-    let profile = app.profile.as_ref();
-    match profile.and_then(|profile| profile.details.as_ref()) {
-        Some(Ok(details)) => {
-            if !details.description.trim().is_empty() {
-                body = body.push(profile_value("About", &details.description));
-            }
-            if let Some(hours) = &details.hours
-                && !hours.opening_hours.is_empty()
-            {
-                body = body.push(profile_value("Business hours", &business_hours(hours)));
-            }
-        }
-        Some(Err(_)) => body = body.push(text("Profile details unavailable").size(12).style(muted_text)),
-        None => body = body.push(text("Loading profile…").size(12).style(muted_text)),
-    }
-
-    let history = profile.and_then(|profile| profile.history);
-    let live_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
-    let count = live_count.or(history.and_then(|(count, _)| count));
-    let count_text = count.map(fmt_count).unwrap_or_else(|| {
-        if history.is_none() { "Loading…".into() } else { "Unavailable".into() }
-    });
-    body = body.push(profile_value("Messages", &count_text));
-    let first = history.and_then(|(_, first)| first);
-    let date = match first {
-        Some(first) => fmt_datetime(first),
-        None if count == Some(0) => "No messages".into(),
-        None if history.is_none() => "Loading…".into(),
-        None => "Unavailable".into(),
-    };
-    body = body.push(profile_value("First message", &date));
-
-    scrollable(container(body).padding(10).width(Length::Fill)).height(Length::Fill).into()
+    scrollable(container(body).padding(10).width(Length::Fill))
+        .id(PROFILE_SCROLL)
+        .height(Length::Fill)
+        .into()
 }
 
 fn business_hours(hours: &tdlib_rs::types::BusinessOpeningHours) -> String {
@@ -1470,6 +1582,7 @@ fn to_latest_button<'a>() -> Element<'a, Message> {
 fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
     let width = emoji_width(app.size, app.side_viewer()) - 1.0;
     let cell_width = (width - 2.0 * EMOJI_PAD).max(0.0) / emoji::COLS as f32;
+    let focused = picker.focused;
     let tabs = Row::with_children(emoji::TABS.iter().enumerate().map(|(i, (icon, _))| {
         let active = i == picker.tab && picker.query.is_empty();
         mouse_area(
@@ -1478,7 +1591,7 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
                 .height(EMOJI_TABS_H - 4.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
-                .style(move |t: &Theme| selection_style(t, active, true)),
+                .style(move |theme| sidebar_selection_style(theme, active, focused)),
         )
         .on_press(Message::EmojiTab(i))
         .interaction(Interaction::Pointer)
@@ -2364,19 +2477,51 @@ fn custom_emoji_image(app: &App, sticker: &Media) -> Option<iced::widget::image:
     }
 }
 
+fn viewer_photo(app: &App, full: i32, preview: i32) -> Element<'_, Message> {
+    match app.media.image(full).or_else(|| app.media.image(preview)) {
+        Some(handle) => image(handle.clone())
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        None => center(text(loading_label("Loading…")).size(14)).into(),
+    }
+}
+
+fn viewer_frame(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(12)
+        .style(|_: &Theme| container::Style {
+            background: Some(Color::from_rgb8(0x0b, 0x0b, 0x0f).into()),
+            text_color: Some(Color::WHITE),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn profile_gallery<'a>(app: &'a App, gallery: &ProfileGallery) -> Element<'a, Message> {
+    let content = match gallery.photos.get(gallery.index) {
+        Some(photo) => viewer_photo(app, photo.full, photo.preview),
+        None => {
+            let label = if gallery.loading {
+                "Loading photos…"
+            } else if gallery.error {
+                "Photos unavailable"
+            } else {
+                "No profile photos"
+            };
+            center(text(label).size(14)).into()
+        }
+    };
+    viewer_frame(content)
+}
+
 /// Full-screen photo or video, shown instead of the panes.
 fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
     let content: Element<_> = match app.viewer_media()? {
-        Media::Photo { preview, full } => {
-            match app.media.image(full.id).or_else(|| app.media.image(preview.id)) {
-                Some(handle) => image(handle.clone())
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-                None => center(text(loading_label("Loading…")).size(14)).into(),
-            }
-        }
+        Media::Photo { preview, full } => viewer_photo(app, full.id, preview.id),
         Media::Video { .. } => match app.video.as_ref().and_then(VideoPlayback::video) {
             // The player says it shrinks, so a column would lay it out
             // first, at the video's own height, at the top: in a filling
@@ -2405,17 +2550,7 @@ fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
         },
         _ => return None,
     };
-    Some(
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(12)
-            .style(|_: &Theme| container::Style {
-                background: Some(Color::from_rgb8(0x0b, 0x0b, 0x0f).into()),
-                ..Default::default()
-            })
-            .into(),
-    )
+    Some(viewer_frame(content))
 }
 
 /// The viewer beside the chat: a click gives it the keys, a line on top
@@ -2936,6 +3071,8 @@ fn status_line(app: &App) -> Element<'_, Message> {
     let visual = app.visual.is_some() && mode == Mode::Normal;
     let in_text = matches!(mode, Mode::Text | Mode::Read);
     let label = match app.text_pending.selection(app.text_input()) {
+        _ if app.profile_gallery.is_some() => "PHOTOS",
+        _ if app.profile_row.is_some() => "PROFILE",
         Some((_, _, lines)) if in_text => if lines { "V-LINE" } else { "VISUAL" },
         _ if visual => "VISUAL",
         _ => mode.label(),
@@ -2963,6 +3100,14 @@ fn status_line(app: &App) -> Element<'_, Message> {
     let busy = app.busy().map(|busy| busy_indicator(app, busy));
 
     let viewer_hint = match app.viewer_media() {
+        _ if let Some(gallery) = &app.profile_gallery => {
+            let mut keys = vec![("j/k", "next/previous"), ("Esc", "profile")];
+            if gallery.error {
+                keys.push(("j", "retry loading"));
+            }
+            Some(keys)
+        }
+        _ if app.profile_row.is_some() => Some(vec![("j/k", "move"), ("Enter", "open/copy"), ("y", "copy"), ("o", "photos"), ("Esc", "back")]),
         _ if !app.viewer_keys() => None,
         Some(Media::Video { .. }) => {
             let mut keys = vec![
@@ -3027,6 +3172,14 @@ fn status_line(app: &App) -> Element<'_, Message> {
     };
 
     let position = match (&app.open, app.focus) {
+        _ if let Some(gallery) = &app.profile_gallery => {
+            if gallery.photos.is_empty() {
+                String::new()
+            } else {
+                let more = if gallery.next.is_some() { "+" } else { "" };
+                format!("{}/{}{more}", fmt_count(gallery.index + 1), fmt_count(gallery.photos.len()))
+            }
+        }
         (Some(open), Focus::Messages) if !open.msgs.is_empty() => {
             format!("{}/{}", fmt_count(open.cursor + 1), fmt_count(open.msgs.len()))
         }

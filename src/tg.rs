@@ -572,7 +572,7 @@ pub async fn first_message_date(chat_id: i64) -> Res<Option<i32>> {
     Ok(page.messages.into_iter().flatten().map(|message| message.date).min())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfileTarget {
     User(i64),
     BasicGroup(i64),
@@ -596,6 +596,12 @@ pub struct ProfileDetails {
     pub hours: Option<types::BusinessOpeningHours>,
 }
 
+pub async fn supergroup_full_info(id: i64) -> Res<types::SupergroupFullInfo> {
+    let enums::SupergroupFullInfo::SupergroupFullInfo(info) =
+        functions::get_supergroup_full_info(id, client()).await.map_err(err)?;
+    Ok(info)
+}
+
 pub async fn profile(target: ProfileTarget) -> Res<ProfileDetails> {
     let description = match target {
         ProfileTarget::User(id) => {
@@ -613,13 +619,67 @@ pub async fn profile(target: ProfileTarget) -> Res<ProfileDetails> {
                 functions::get_basic_group_full_info(id, client()).await.map_err(err)?;
             info.description
         }
-        ProfileTarget::Supergroup(id) => {
-            let enums::SupergroupFullInfo::SupergroupFullInfo(info) =
-                functions::get_supergroup_full_info(id, client()).await.map_err(err)?;
-            info.description
-        }
+        ProfileTarget::Supergroup(id) => supergroup_full_info(id).await?.description,
     };
     Ok(ProfileDetails { description, hours: None })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProfilePhoto {
+    pub preview: i32,
+    pub full: i32,
+}
+
+impl ProfilePhoto {
+    fn of(photo: &types::ChatPhoto) -> Option<Self> {
+        let side = |size: &types::PhotoSize| size.width.max(size.height);
+        let preview = photo.sizes.iter().min_by_key(|size| side(size))?.photo.id;
+        let full = photo.sizes.iter().max_by_key(|size| side(size))?.photo.id;
+        Some(Self { preview, full })
+    }
+
+    pub fn same_photo(self, other: Self) -> bool {
+        [self.preview, self.full].contains(&other.preview) || [self.preview, self.full].contains(&other.full)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilePhotoCursor {
+    User { id: i64, offset: i32 },
+    Chat { id: i64, from_message: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfilePhotoPage {
+    pub photos: Vec<ProfilePhoto>,
+    pub next: Option<ProfilePhotoCursor>,
+}
+
+pub async fn profile_photos(cursor: ProfilePhotoCursor) -> Res<ProfilePhotoPage> {
+    const LIMIT: i32 = 50;
+    let (photos, next) = match cursor {
+        ProfilePhotoCursor::User { id, offset } => {
+            let enums::ChatPhotos::ChatPhotos(page) =
+                functions::get_user_profile_photos(id, offset, LIMIT, client()).await.map_err(err)?;
+            let end = offset.saturating_add(page.photos.len() as i32);
+            let next = (end > offset && end < page.total_count).then_some(ProfilePhotoCursor::User { id, offset: end });
+            let photos = page.photos.iter().filter_map(ProfilePhoto::of).collect();
+            (photos, next)
+        }
+        ProfilePhotoCursor::Chat { id, from_message } => {
+            let enums::FoundChatMessages::FoundChatMessages(page) = functions::search_chat_messages(
+                id, None, String::new(), None, from_message, 0, LIMIT, Some(enums::SearchMessagesFilter::ChatPhoto), client(),
+            ).await.map_err(err)?;
+            let next = (page.next_from_message_id > 0 && page.next_from_message_id != from_message)
+                .then_some(ProfilePhotoCursor::Chat { id, from_message: page.next_from_message_id });
+            let photos = page.messages.iter().filter_map(|message| match &message.content {
+                MessageContent::MessageChatChangePhoto(change) => ProfilePhoto::of(&change.photo),
+                _ => None,
+            }).collect();
+            (photos, next)
+        }
+    };
+    Ok(ProfilePhotoPage { photos, next })
 }
 
 /// Last message sent no later than `date` (unix time).

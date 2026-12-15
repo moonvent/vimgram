@@ -107,7 +107,8 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `gc`, click on "💬 N comments" | the comments of a channel post: `i` comments, `r` answers a comment, `Esc` (or `Ctrl-o`) goes back to the post |
 | `Ctrl-o`, `Ctrl-i` | back to the chat (and message, and folder) you came from — by `gu`/`gk`, `gf`, `gc`, a t.me link or opening another chat — and forward again |
 | `Alt-e`, `Ctrl-.`, `ge`, `:emoji` | focus the Emoji tab in the current writable chat. Use `h`/`j`/`k`/`l` to move, `Enter` to insert, `Tab`/`[`/`]`/`1`-`0` to switch groups, and `/` to search. `Esc` leaves the search or releases keyboard focus, keeping the sidebar visible |
-| `Alt-i`, `gi`, click the chat header | show the Profile tab. It shows the details Telegram makes available, including the username, bio, status, last seen, business hours, message count and first message date. Hover the masked phone number to reveal it |
+| `Alt-i`, `gi`, click the chat header | open and focus the Profile tab. Use `j`/`k` or the arrow keys to move and `y` or `Enter` to copy a field. Hover the masked phone number to reveal it. `Esc` returns focus to the chat |
+| `o` in Profile, or `Enter` on the avatar | enlarge the profile photo. Use `j`/`k` or the arrow keys to browse available photos and `Esc` to return to Profile |
 | `:sidebar on`, `:sidebar off` | enable or hide the Emoji and Profile sidebar. The setting is remembered across restarts |
 | **Last observed online** in Profile | for `last seen recently`, shows the most recent time the running client received an online status from Telegram. The timestamp is saved locally across restarts |
 | One emoji in the compose field | matching static and animated stickers. Click a sticker to send it, or use `↑` while typing to select the first suggestion, `←`/`→` to move, and `Enter` to send |
