@@ -79,7 +79,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
-                    Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :attach  :export  :date 01.05.2024  \
+                    Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
@@ -178,6 +178,10 @@ pub enum Message {
     PollOption(i64, usize),
     /// Click on "Vote": give the options picked in a multiple-answer poll.
     PollVote(i64),
+    /// Show or hide who voted in the public poll of message `0` (`:voters`).
+    PollWho(i64),
+    /// Who voted, option by option, in the poll of message `1` in chat `0`.
+    PollVoters(i64, i64, Result<Vec<Vec<Sender>>, String>),
     Pinned {
         chat_id: i64,
         result: Result<Vec<Msg>, String>,
@@ -2295,6 +2299,14 @@ impl App {
                 let picks = self.poll_picks.get(&id).cloned().unwrap_or_default();
                 return self.vote(id, picks);
             }
+            Message::PollWho(id) => return self.toggle_voters(id),
+            Message::PollVoters(chat_id, id, found) => {
+                match found {
+                    Ok(found) => self.show_voters(chat_id, id, &found),
+                    Err(e) => self.error(format!("Voters: {e}")),
+                }
+                Task::none()
+            }
             Message::ToggleVersions(id) => {
                 self.select_message(id);
                 self.toggle_versions()
@@ -2981,6 +2993,7 @@ impl App {
                     && open.msgs[i].members.len() == 1
                 {
                     let msg = &mut open.msgs[i];
+                    let shown_voters = msg.poll.as_ref().map(poll_voters_shown).unwrap_or_default();
                     msg.media = tg::media(&u.new_content).into_iter().collect();
                     msg.text = tg::message_text(&u.new_content, msg.outgoing);
                     msg.links = tg::content_links(&u.new_content, &msg.text);
@@ -2990,12 +3003,21 @@ impl App {
                     // Votes arrive here too: the poll is replaced, and it is no edit
                     // (`editable` is false for it, `edited` stays as it was).
                     msg.poll = tg::poll(&u.new_content);
+                    // Who voted stays shown, and is asked for again: a vote came.
+                    let mut tasks = Vec::new();
+                    if let Some(poll) = msg.poll.as_mut().filter(|_| !shown_voters.is_empty()) {
+                        for (option, who) in poll.options.iter_mut().zip(shown_voters) {
+                            option.who = who;
+                        }
+                        tasks.push(voters_task(u.chat_id, u.message_id, poll.options.len()));
+                    }
                     let msg = msg.clone();
                     self.archive_save(std::slice::from_ref(&msg));
                     // The history shown gets the new text too.
                     if !msg.versions.is_empty() {
-                        return self.load_versions(&msg);
+                        tasks.push(self.load_versions(&msg));
                     }
+                    return Task::batch(tasks);
                 }
             }
             // Listened on another device, or by the recipient.
@@ -5799,6 +5821,47 @@ impl App {
         }
     }
 
+    /// `:voters`, or a click on a poll's vote count: show who voted for each
+    /// option of a public poll, or hide them again.
+    fn toggle_voters(&mut self, msg_id: i64) -> Task<Message> {
+        let Some(open) = self.open.as_mut() else {
+            return Task::none();
+        };
+        let chat_id = open.id;
+        let Some(poll) = open.position(msg_id).and_then(|i| open.msgs[i].poll.as_mut()) else {
+            self.error("No poll here");
+            return Task::none();
+        };
+        if !poll_voters_shown(poll).is_empty() {
+            for option in &mut poll.options {
+                option.who = None;
+            }
+            return Task::none();
+        }
+        match voters_hidden(poll) {
+            Some(why) => {
+                self.error(why);
+                Task::none()
+            }
+            None => voters_task(chat_id, msg_id, poll.options.len()),
+        }
+    }
+
+    fn show_voters(&mut self, chat_id: i64, msg_id: i64, found: &[Vec<Sender>]) {
+        let names: Vec<Vec<String>> = found
+            .iter()
+            .map(|senders| senders.iter().map(|&s| self.sender_name(s).to_owned()).collect())
+            .collect();
+        let Some(open) = self.open.as_mut().filter(|o| o.id == chat_id) else {
+            return;
+        };
+        if let Some(poll) = open.position(msg_id).and_then(|i| open.msgs[i].poll.as_mut()) {
+            for (option, names) in poll.options.iter_mut().zip(names) {
+                option.who = Some(names);
+            }
+        }
+    }
+
     /// `:stoppoll`: close your own poll under the cursor.
     fn stop_poll(&mut self) -> Task<Message> {
         let Some(m) = self.focused_message() else {
@@ -5816,6 +5879,10 @@ impl App {
 
     /// `:poll` and `:quiz`: send one to the open chat, as a reply when replying.
     fn send_poll(&mut self, args: &str, quiz: bool) -> Task<Message> {
+        if matches!(self.compose, Compose::Edit(_)) {
+            self.error("A message cannot become a poll: Esc stops editing");
+            return Task::none();
+        }
         let Some(open) = &self.open else {
             self.error("Open a chat first (Enter)");
             return Task::none();
@@ -5925,6 +5992,10 @@ impl App {
             },
             ("vote", numbers) => return self.vote_command(numbers.unwrap_or("")),
             ("stoppoll", _) => return self.stop_poll(),
+            ("voters", _) => match self.focused_message().filter(|m| m.poll.is_some()).map(|m| m.id) {
+                Some(id) => return self.toggle_voters(id),
+                None => self.error("No poll here"),
+            },
             ("poll" | "quiz", Some(args)) => return self.send_poll(args, cmd == "quiz"),
             ("poll", None) => self.error("Usage: :poll [-m] [-p] Question | A | B | C"),
             ("quiz", None) => self.error("Usage: :quiz Question | *Right | Wrong | Wrong [| ? explanation]"),
@@ -7132,6 +7203,32 @@ fn parse_when(arg: &str, now: chrono::DateTime<chrono::Local>) -> Option<i32> {
 }
 
 /// The 0-based options `:vote` asks for (1-based numbers), or why not.
+/// Asks who voted for each of `options` options of a poll.
+fn voters_task(chat_id: i64, msg_id: i64, options: usize) -> Task<Message> {
+    Task::perform(tg::poll_voters(chat_id, msg_id, options), move |found| Message::PollVoters(chat_id, msg_id, found))
+}
+
+/// Who voted, as shown, option by option; empty: not shown.
+fn poll_voters_shown(poll: &tg::Poll) -> Vec<Option<Vec<String>>> {
+    if poll.options.iter().all(|o| o.who.is_none()) {
+        return Vec::new();
+    }
+    poll.options.iter().map(|o| o.who.clone()).collect()
+}
+
+/// Why who voted cannot be seen in `poll`; `None`: it can.
+fn voters_hidden(poll: &tg::Poll) -> Option<&'static str> {
+    if poll.anonymous {
+        Some("This poll is anonymous")
+    } else if !poll.show_results() {
+        Some("Vote first to see who voted")
+    } else if poll.total_voters == 0 {
+        Some("No votes yet")
+    } else {
+        None
+    }
+}
+
 fn poll_answer(poll: &tg::Poll, numbers: &str) -> Result<Vec<i32>, String> {
     if poll.closed {
         return Err("This poll is closed".into());
@@ -7167,6 +7264,7 @@ mod tests {
             percent: 0,
             chosen: chosen.contains(&i),
             pending: false,
+            who: None,
         };
         tg::Poll {
             id: 1,
@@ -7177,7 +7275,23 @@ mod tests {
             closed: false,
             close_date: 0,
             kind: tg::PollKind::Regular { multiple },
+            recent_voters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn who_voted_is_shown_only_where_it_can_be() {
+        assert_eq!(voters_hidden(&poll(false, &[0])), Some("This poll is anonymous"));
+        let public = |chosen: &[usize], voters| tg::Poll { anonymous: false, total_voters: voters, ..poll(false, chosen) };
+        assert_eq!(voters_hidden(&public(&[], 3)), Some("Vote first to see who voted"));
+        assert_eq!(voters_hidden(&public(&[1], 0)), Some("No votes yet"));
+        assert_eq!(voters_hidden(&public(&[1], 3)), None);
+        let closed = tg::Poll { closed: true, ..public(&[], 3) };
+        assert_eq!(voters_hidden(&closed), None);
+        let mut shown = public(&[1], 3);
+        assert!(poll_voters_shown(&shown).is_empty());
+        shown.options[1].who = Some(vec!["Ann".into()]);
+        assert_eq!(poll_voters_shown(&shown), vec![None, Some(vec!["Ann".to_owned()]), None]);
     }
 
     #[test]

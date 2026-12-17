@@ -836,8 +836,16 @@ pub struct NewPoll {
     pub quiz: Option<(usize, String)>,
 }
 
-/// Most options TDLib's `poll_answer_count_max` allows by default.
+/// Most options a poll takes when TDLib's `poll_answer_count_max` is unknown.
 pub const POLL_OPTIONS_MAX: usize = 10;
+
+/// Most options a poll may have now: TDLib's `poll_answer_count_max`.
+async fn poll_options_max() -> usize {
+    match functions::get_option("poll_answer_count_max".into(), client()).await {
+        Ok(enums::OptionValue::Integer(v)) if v.value > 1 => v.value as usize,
+        _ => POLL_OPTIONS_MAX,
+    }
+}
 
 /// The arguments of `:poll` and `:quiz`: `[-m] [-p] Question | A | B | …`.
 /// A quiz marks the right option with a leading `*` and may end with
@@ -872,9 +880,6 @@ pub fn parse_poll(args: &str, quiz: bool) -> Result<NewPoll, String> {
     if parts.len() < 2 {
         return Err("A poll needs at least 2 options".into());
     }
-    if parts.len() > POLL_OPTIONS_MAX {
-        return Err(format!("A poll takes at most {POLL_OPTIONS_MAX} options"));
-    }
     let mut right = None;
     for (i, option) in parts.iter_mut().enumerate() {
         if quiz && let Some(text) = option.strip_prefix('*') {
@@ -900,6 +905,10 @@ pub fn parse_poll(args: &str, quiz: bool) -> Result<NewPoll, String> {
 }
 
 pub async fn send_poll(chat_id: i64, poll: NewPoll, options: SendOptions) -> Res<()> {
+    let max = poll_options_max().await;
+    if poll.options.len() > max {
+        return Err(format!("A poll takes at most {max} options"));
+    }
     let text = |t: String| types::FormattedText { text: t, entities: Vec::new() };
     let r#type = match poll.quiz {
         Some((correct, explanation)) => enums::PollType::Quiz(types::PollTypeQuiz {
@@ -920,6 +929,18 @@ pub async fn send_poll(chat_id: i64, poll: NewPoll, options: SendOptions) -> Res
 /// Vote for these 0-based options; none takes the vote back.
 pub async fn set_poll_answer(chat_id: i64, message_id: i64, option_ids: Vec<i32>) -> Res<()> {
     functions::set_poll_answer(chat_id, message_id, option_ids, client()).await.map_err(err)
+}
+
+/// Who voted for each option of a public poll: the first ones TDLib gives
+/// (up to 50 an option), option by option.
+pub async fn poll_voters(chat_id: i64, message_id: i64, options: usize) -> Res<Vec<Vec<Sender>>> {
+    let mut out = Vec::with_capacity(options);
+    for option in 0..options {
+        let enums::MessageSenders::MessageSenders(found) =
+            functions::get_poll_voters(chat_id, message_id, option as i32, 0, 50, client()).await.map_err(err)?;
+        out.push(found.senders.iter().map(Sender::from).collect());
+    }
+    Ok(out)
 }
 
 pub async fn stop_poll(chat_id: i64, message_id: i64) -> Res<()> {
@@ -1804,6 +1825,9 @@ pub struct Poll {
     /// Unix time it closes by itself; 0: never.
     pub close_date: i32,
     pub kind: PollKind,
+    /// The last few who voted, in a public poll.
+    #[serde(default)]
+    pub recent_voters: Vec<Sender>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1814,6 +1838,9 @@ pub struct PollOption {
     pub chosen: bool,
     /// The vote is on its way to the server.
     pub pending: bool,
+    /// Who voted for it, once asked for (`:voters`): names, the first 50 at most.
+    #[serde(skip)]
+    pub who: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1863,6 +1890,7 @@ pub fn poll(content: &MessageContent) -> Option<Poll> {
                 percent: o.vote_percentage,
                 chosen: o.is_chosen,
                 pending: o.is_being_chosen,
+                who: None,
             })
             .collect(),
         total_voters: p.total_voter_count,
@@ -1873,6 +1901,7 @@ pub fn poll(content: &MessageContent) -> Option<Poll> {
             enums::PollType::Regular(r) => PollKind::Regular { multiple: r.allow_multiple_answers },
             enums::PollType::Quiz(q) => PollKind::Quiz { correct: q.correct_option_id, explanation: q.explanation.text.clone() },
         },
+        recent_voters: p.recent_voter_ids.iter().map(Sender::from).collect(),
     })
 }
 
@@ -2974,7 +3003,8 @@ mod poll_tests {
         assert!(parse_poll(" | a | b", false).is_err());
         assert!(parse_poll("Q | a | ", false).is_err());
         let many = format!("Q | {}", (0..11).map(|i| i.to_string()).collect::<Vec<_>>().join(" | "));
-        assert!(parse_poll(&many, false).is_err());
+        // How many options fit is the server's to say; `send_poll` asks it.
+        assert_eq!(parse_poll(&many, false).unwrap().options.len(), 11);
         assert!(parse_poll(&format!("Q | {} | b", "x".repeat(101)), false).is_err());
     }
 

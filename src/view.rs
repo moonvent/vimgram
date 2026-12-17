@@ -275,7 +275,22 @@ fn poll_option_width(poll: &tg::Poll, width: f32) -> f32 {
 fn poll_option_height(poll: &tg::Poll, option: &tg::PollOption, width: f32) -> f32 {
     let lines = text_lines(&option.text, poll_option_width(poll, width)).max(1);
     let bar = if poll.show_results() { POLL_BAR_H } else { 0.0 };
-    lines as f32 * LINE_H + 2.0 * POLL_OPTION_PAD + bar + POLL_OPTION_GAP
+    let who = poll_who(option).map_or(0, |who| text_lines(&who, poll_option_width(poll, width)).max(1));
+    (lines + who) as f32 * LINE_H + 2.0 * POLL_OPTION_PAD + bar + POLL_OPTION_GAP
+}
+
+/// Who voted for `option`, once asked for (`:voters`).
+fn poll_who(option: &tg::PollOption) -> Option<String> {
+    let names = option.who.as_ref()?;
+    if names.is_empty() {
+        return Some("No one".into());
+    }
+    let mut who = names.join(", ");
+    let more = usize::try_from(option.voters).unwrap_or(0).saturating_sub(names.len());
+    if more > 0 {
+        who.push_str(&format!(" and {} more", fmt_count(more as i32)));
+    }
+    Some(who)
 }
 
 fn poll_button_shown(poll: &tg::Poll) -> bool {
@@ -2269,6 +2284,9 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
         if poll.voted() && poll.open() {
             keys.push((":vote", "retract"));
         }
+        if !poll.anonymous && poll.show_results() && poll.total_voters > 0 {
+            keys.push((":voters", "who voted"));
+        }
         if m.outgoing && !poll.closed {
             keys.push((":stoppoll", "close"));
         }
@@ -2463,6 +2481,8 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
     }
     if poll.closed {
         kind.push_str(" · closed");
+    } else if poll.close_date > 0 {
+        kind.push_str(&format!(" · closes {}", fmt_time(poll.close_date, false)));
     }
     let mut block = column![
         emoji_text(&poll.question).size(TEXT).line_height(MSG_LINE_HEIGHT).font(bold).wrapping(Wrapping::WordOrGlyph),
@@ -2522,6 +2542,12 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
             let rest = space::horizontal().width(Length::FillPortion((100 - share).max(1)));
             entry = entry.push(row![fill, rest]);
         }
+        if let Some(who) = poll_who(option) {
+            entry = entry.push(
+                container(emoji_text(&who).size(TEXT).line_height(MSG_LINE_HEIGHT).wrapping(Wrapping::WordOrGlyph).style(muted_text))
+                    .padding(iced::Padding { left: POLL_MARK_W, right: POLL_PERCENT_W, ..Default::default() }),
+            );
+        }
         let entry: Element<_> = if results || !poll.open() {
             entry.into()
         } else {
@@ -2562,12 +2588,28 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
     if let Some(note) = poll_explained(poll) {
         block = block.push(emoji_text(note).size(TEXT).line_height(MSG_LINE_HEIGHT).wrapping(Wrapping::WordOrGlyph).style(muted_text));
     }
-    let votes = match poll.total_voters {
+    let mut votes = match poll.total_voters {
         0 => "No votes yet".to_owned(),
         1 => "1 vote".to_owned(),
         n => format!("{} votes", fmt_count(n)),
     };
-    block = block.push(container(text(votes).size(12).style(muted_text)).height(POLL_META_H).align_y(Alignment::Center));
+    // A public poll names its last voters, and the count shows them all.
+    let public = !poll.anonymous && results && poll.total_voters > 0;
+    let all_shown = poll.options.iter().any(|o| o.who.is_some());
+    if public && !all_shown && !poll.recent_voters.is_empty() {
+        let names: Vec<&str> = poll.recent_voters.iter().map(|&s| app.sender_name(s)).collect();
+        votes = format!("{votes} · {}", names.join(", "));
+    }
+    let footer = container(text(votes).size(12).wrapping(Wrapping::None).style(muted_text))
+        .height(POLL_META_H)
+        .align_y(Alignment::Center)
+        .clip(true);
+    let footer: Element<_> = if public {
+        mouse_area(footer).on_press(Message::PollWho(msg_id)).interaction(Interaction::Pointer).into()
+    } else {
+        footer.into()
+    };
+    block = block.push(footer);
     container(block)
         .max_width(text_max_width(app))
         .padding(iced::Padding { top: POLL_GAP, ..Default::default() })
@@ -3464,7 +3506,7 @@ mod tests {
     use super::*;
 
     fn poll(votes: bool) -> tg::Poll {
-        let option = |t: &str, chosen| tg::PollOption { text: t.into(), voters: 1, percent: 50, chosen, pending: false };
+        let option = |t: &str, chosen| tg::PollOption { text: t.into(), voters: 1, percent: 50, chosen, pending: false, who: None };
         tg::Poll {
             id: 1,
             question: "Which one?".into(),
@@ -3474,6 +3516,7 @@ mod tests {
             closed: false,
             close_date: 0,
             kind: tg::PollKind::Regular { multiple: false },
+            recent_voters: Vec::new(),
         }
     }
 
@@ -3489,6 +3532,27 @@ mod tests {
         assert!(poll_height(&long, 300.0) > poll_height(&before, 300.0) + 3.0 * LINE_H);
         let multiple = tg::Poll { kind: tg::PollKind::Regular { multiple: true }, ..poll(false) };
         assert_eq!(poll_height(&multiple, 500.0), poll_height(&before, 500.0) + POLL_BUTTON_H + POLL_OPTION_GAP);
+        // Who voted takes a line under each option.
+        let mut shown = poll(true);
+        shown.options[0].who = Some(vec!["Ann".into()]);
+        shown.options[1].who = Some(Vec::new());
+        assert_eq!(poll_height(&shown, 500.0), poll_height(&after, 500.0) + 2.0 * LINE_H);
+    }
+
+    #[test]
+    fn voters_beyond_those_listed_are_counted() {
+        let option = |voters, who: &[&str]| tg::PollOption {
+            text: "a".into(),
+            voters,
+            percent: 0,
+            chosen: false,
+            pending: false,
+            who: Some(who.iter().map(|&w| w.to_owned()).collect()),
+        };
+        assert_eq!(poll_who(&option(2, &["Ann", "Bob"])).as_deref(), Some("Ann, Bob"));
+        assert_eq!(poll_who(&option(60, &["Ann"])).as_deref(), Some("Ann and 59 more"));
+        assert_eq!(poll_who(&option(0, &[])).as_deref(), Some("No one"));
+        assert_eq!(poll_who(&tg::PollOption { who: None, ..option(1, &[]) }), None);
     }
 
     #[test]
