@@ -597,6 +597,10 @@ pub struct OpenChat {
     pub tag: Option<String>,
     /// The chat is a discussion group, showing the comments of a post.
     pub thread: Option<CommentThread>,
+    /// The message under the cursor when the wheel last moved the list:
+    /// while the cursor stays on it, the list stays where the wheel left it
+    /// (no bringing a tall message back to its edge).
+    wheeled: Option<i64>,
 }
 
 /// The comments of a channel post, shown in its discussion group.
@@ -638,6 +642,7 @@ impl OpenChat {
             bottom: 0,
             shift: 0.0,
             drawn: None,
+            wheeled: None,
             heights: HashMap::new(),
             heights_width: 0.0,
             loading: false,
@@ -690,6 +695,11 @@ impl OpenChat {
             return None;
         }
         self.heights.get(&self.msgs.get(i)?.id).copied()
+    }
+
+    /// The wheel put the list where it is, and the cursor hasn't moved since.
+    fn wheel_placed(&self) -> bool {
+        self.wheeled.is_some() && self.wheeled == self.msgs.get(self.cursor).map(|m| m.id)
     }
 
     /// The messages placed to the pixel, under a screen `height` tall.
@@ -3555,6 +3565,7 @@ impl App {
         let loaded = if after { open.first_after(id) } else { open.position(id) };
         if let Some(i) = loaded {
             open.cursor = i;
+            open.wheeled = None;
             self.scroll_messages();
             return Task::none();
         }
@@ -6672,6 +6683,9 @@ impl App {
             return;
         };
         let cursor = open.cursor;
+        if open.wheel_placed() {
+            return;
+        }
         if !stack.tall(cursor) && !stack.fully_visible(cursor, y) && stack.visible(y).contains(&cursor) {
             let to = stack.reveal(y, cursor, 0, false);
             open.scroll_to(&stack, to);
@@ -6714,6 +6728,7 @@ impl App {
         let to = stack.clamp(y - pixels);
         open.scroll_to(&stack, to);
         open.cursor = stack.follow(to, open.cursor);
+        open.wheeled = open.msgs.get(open.cursor).map(|m| m.id);
         if notched {
             self.glide_by(to - y, stack.view);
         } else {
@@ -6734,6 +6749,7 @@ impl App {
                 }
                 let before = open.cursor;
                 open.cursor = index.min(open.msgs.len() - 1);
+                open.wheeled = None;
                 let (cursor, up) = (open.cursor, open.cursor < before);
                 let next = cursor.abs_diff(before) == 1;
                 let moved = self.reveal_cursor(up, next);
@@ -6796,6 +6812,9 @@ impl App {
         };
         let last = open.msgs.len() - 1;
         open.cursor = open.cursor.min(last);
+        if open.wheel_placed() {
+            return 0.0;
+        }
         let to = if stack.tall(open.cursor) {
             stack.reveal(y, open.cursor, 0, up && next)
         } else {
