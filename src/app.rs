@@ -15,7 +15,7 @@ use crate::config::{self, Config};
 use crate::clipboard::{self, Clip};
 use crate::feed::{self, Stack};
 use crate::emoji::{self, Picker, React};
-use crate::{autostart, document, export, fonts, icon, instance, notify, nvim, tray};
+use crate::{autostart, complete, document, export, fonts, icon, instance, notify, nvim, tray};
 use crate::media::{self, Kind, Loaded, Shared, Store};
 use crate::player::{self, Audio, Movie, SpeedKind, Speeds};
 use crate::tg::{
@@ -80,7 +80,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
-                    gb/:bionic bold word starts  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
+                    gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -178,6 +178,8 @@ pub enum Message {
     PollOption(i64, usize),
     /// Click on "Vote": give the options picked in a multiple-answer poll.
     PollVote(i64),
+    /// Click on a command line completion.
+    PickCompletion(usize),
     /// Show or hide who voted in the public poll of message `0` (`:voters`).
     PollWho(i64),
     /// Who voted, option by option, in the poll of message `1` in chat `0`.
@@ -322,6 +324,15 @@ pub enum Pane {
     Chats,
     Messages,
     Emoji,
+}
+
+/// Completions offered for the command line (`complete::complete`).
+pub struct CmdCompletion {
+    /// Byte where the completed part of the line starts.
+    pub start: usize,
+    pub items: Vec<complete::Item>,
+    /// The one Tab put in the line.
+    pub selected: Option<usize>,
 }
 
 /// What Enter in Insert mode does with the composed text.
@@ -1109,6 +1120,8 @@ pub struct App {
     paste: PasteTarget,
     scroll_pixels: f32,
     pub cmdline: Input,
+    /// Completions of the command line, shown while typing a `:` command.
+    pub completion: Option<CmdCompletion>,
     pub filter: String,
     pub global: Global,
     /// The cursor of the chat list is on this message of `global`.
@@ -1310,6 +1323,7 @@ impl App {
             paste: PasteTarget::Input(None),
             scroll_pixels: 0.0,
             cmdline: Input::default(),
+            completion: None,
             filter: String::new(),
             global: Global::default(),
             transfers: HashMap::new(),
@@ -2300,6 +2314,12 @@ impl App {
                 return self.vote(id, picks);
             }
             Message::PollWho(id) => return self.toggle_voters(id),
+            Message::PickCompletion(i) => {
+                if self.mode == Mode::Command {
+                    self.accept_completion(i);
+                }
+                Task::none()
+            }
             Message::PollVoters(chat_id, id, found) => {
                 match found {
                     Ok(found) => self.show_voters(chat_id, id, &found),
@@ -5617,7 +5637,21 @@ impl App {
             },
             _ => None,
         };
+        if !search && let Key::Named(Named::Tab) = key {
+            self.tab_complete(mods.shift());
+            return Task::none();
+        }
+        // Like zsh: `/` after a folder Tab put in goes into it.
+        if !search
+            && text == Some("/")
+            && self.cmdline.split().0.ends_with('/')
+            && self.completion.as_ref().is_some_and(|c| c.selected.is_some())
+        {
+            self.refresh_completion();
+            return Task::none();
+        }
         if let Some(up) = up {
+            self.completion = None;
             let history = if search { &mut self.search_history } else { &mut self.command_history };
             let current = self.cmdline.as_str().to_owned();
             let entry = if up { history.prev(&current) } else { history.next() }.map(str::to_owned);
@@ -5643,6 +5677,13 @@ impl App {
         // Like Vim: backspace on an empty command line leaves it.
         if was_empty && matches!(key, Key::Named(Named::Backspace)) {
             result = Edit::Cancel;
+        }
+        if !search {
+            match result {
+                Edit::Changed => self.refresh_completion(),
+                Edit::Submit | Edit::Cancel => self.completion = None,
+                Edit::Paste | Edit::Ignored => {}
+            }
         }
         match result {
             Edit::Submit => {
@@ -5670,6 +5711,77 @@ impl App {
             Edit::Paste => self.read_clipboard(PasteTarget::Cmdline),
             Edit::Changed | Edit::Ignored => Task::none(),
         }
+    }
+
+    /// Completions of the command line up to the cursor, shown when there are any.
+    fn refresh_completion(&mut self) {
+        let poll = self
+            .focused_message()
+            .and_then(|m| m.poll.as_ref())
+            .filter(|p| p.open())
+            .map(|p| p.options.iter().map(|o| o.text.clone()).collect())
+            .unwrap_or_default();
+        let src = complete::Sources {
+            themes: Theme::ALL.iter().map(Theme::to_string).collect(),
+            folders: self.folders.iter().map(|f| f.name.clone()).collect(),
+            fonts: &self.typeface.families,
+            poll,
+            list_dir: &complete::read_dir,
+            home: directories::UserDirs::new().map(|d| d.home_dir().to_owned()),
+        };
+        let found = complete::complete(self.cmdline.split().0, &src);
+        self.completion = (!found.items.is_empty()).then_some(CmdCompletion { start: found.start, items: found.items, selected: None });
+    }
+
+    /// Tab: the only completion goes in; with several, Tab and Shift-Tab
+    /// put them in one after another.
+    fn tab_complete(&mut self, back: bool) {
+        if self.completion.is_none() {
+            self.refresh_completion();
+        }
+        let Some(completion) = self.completion.as_mut() else {
+            // A whole command name: on to its arguments.
+            let line = self.cmdline.as_str();
+            if self.cmdline.split().1.is_empty() && complete::find(line).is_some_and(|c| !c.args.is_empty()) {
+                self.cmdline.insert(" ");
+                self.refresh_completion();
+            }
+            return;
+        };
+        let n = completion.items.len();
+        if n == 1 {
+            self.accept_completion(0);
+            return;
+        }
+        let i = match (completion.selected, back) {
+            (None, false) => 0,
+            (None, true) => n - 1,
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+        };
+        completion.selected = Some(i);
+        let (start, text) = (completion.start, completion.items[i].text.clone());
+        self.replace_completed(start, &text);
+    }
+
+    /// Put completion `i` in for good, and offer what may follow it.
+    fn accept_completion(&mut self, i: usize) {
+        let Some((start, item)) = self.completion.as_ref().and_then(|c| Some((c.start, c.items.get(i)?.clone()))) else {
+            return;
+        };
+        let mut text = item.text;
+        // A command that takes arguments gets the space they follow.
+        if start == 0 && complete::find(&text).is_some_and(|c| !c.args.is_empty()) {
+            text.push(' ');
+        }
+        self.replace_completed(start, &text);
+        self.refresh_completion();
+    }
+
+    fn replace_completed(&mut self, start: usize, text: &str) {
+        let (line, cursor) = complete::apply(self.cmdline.as_str(), self.cmdline.cursor(), start, text);
+        self.cmdline.set(&line);
+        self.cmdline.set_cursor(cursor);
     }
 
     fn search_chat(&mut self, query: String) -> Task<Message> {
@@ -6195,6 +6307,7 @@ impl App {
                 (Focus::Messages, _) if self.focused_message().and_then(|m| m.poll.as_ref()).is_some_and(tg::Poll::open) => {
                     self.cmdline.set("vote ");
                     self.mode = Mode::Command;
+                    self.refresh_completion();
                     Task::none()
                 }
                 (Focus::Messages, _) => {
@@ -6236,6 +6349,7 @@ impl App {
             Action::Command => {
                 self.cmdline.clear();
                 self.mode = Mode::Command;
+                self.completion = None;
                 Task::none()
             }
             Action::Search => {

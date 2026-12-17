@@ -23,6 +23,8 @@ const DYSLEXIC_FONTS: [&[u8]; 4] = [
 pub struct Typeface {
     pub family: String,
     system: String,
+    /// Every family installed, sorted, for `:font` completion.
+    pub families: Vec<String>,
 }
 
 impl Typeface {
@@ -36,7 +38,10 @@ impl Typeface {
         let unknown = requested.filter(|_| chosen.is_none()).map(str::to_owned);
         let family = chosen.or_else(|| find_family(db, "Inter")).unwrap_or_else(|| system.clone());
         db.set_sans_serif_family(family.clone());
-        (Self { family, system }, unknown)
+        let mut families: Vec<String> = db.faces().flat_map(|face| &face.families).map(|(family, _)| family.clone()).collect();
+        families.sort_unstable_by_key(|f| f.to_lowercase());
+        families.dedup();
+        (Self { family, system, families }, unknown)
     }
 
     /// Switch to `name` (`dyslexic` and `default` too) while running;

@@ -5,6 +5,7 @@ mod app;
 mod archive;
 mod autostart;
 mod clipboard;
+mod complete;
 mod config;
 mod document;
 mod emoji;

@@ -154,6 +154,11 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 
 Command line: `↑`/`↓` (or `Ctrl-p`/`Ctrl-n`) recall earlier `/` searches and `:` commands
 starting with what you typed; the history survives restarts.
+While you type a `:` command, the commands it may be are listed above the line, each with
+what it takes. `Tab` puts in the only match, or the next one when there are several
+(`Shift-Tab` the previous); a click puts one in. Arguments complete too: theme, folder
+and font names, `on`/`off`, poll options for `:vote`, and files for `:attach` and
+`:export` (`/` after a folder goes into it).
 
 Insert mode: `Enter` sends, `Shift+Enter` new line, `Ctrl-v` paste (text, or a copied
 image / files as attachments), `Ctrl-w` delete word, `Ctrl-u` delete to start, `↑`/`↓` move a line up / down

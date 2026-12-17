@@ -530,7 +530,77 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
             None => main.into(),
         }
     };
+    let body = match completion_popup(app) {
+        Some(popup) => stack![body, popup].into(),
+        None => body,
+    };
     column![body, status_line(app)].into()
+}
+
+/// Most completions listed at once; Tab scrolls through the rest.
+const COMPLETION_ROWS: usize = 10;
+const COMPLETION_TEXT: f32 = 13.0;
+
+/// What the `:` command typed may become, above the command line, the
+/// one Tab put in highlighted. A click puts one in.
+fn completion_popup(app: &App) -> Option<Element<'_, Message>> {
+    let completion = app.completion.as_ref().filter(|_| app.mode == Mode::Command)?;
+    let items = &completion.items;
+    let selected = completion.selected;
+    // A window of rows that keeps the selected one in view.
+    let first = selected.map_or(0, |i| (i + 1).saturating_sub(COMPLETION_ROWS)).min(items.len().saturating_sub(COMPLETION_ROWS));
+    let shown = &items[first..items.len().min(first + COMPLETION_ROWS)];
+    // Wide enough for the widest of each column in this typeface.
+    let per_char = app.message_ch / TEXT * COMPLETION_TEXT * 1.05;
+    let width = |chars: usize| if chars == 0 { 0.0 } else { chars as f32 * per_char + 14.0 };
+    let name_w = width(shown.iter().map(|i| i.text.chars().count()).max().unwrap_or(0));
+    let args_w = width(shown.iter().map(|i| i.args.chars().count()).max().unwrap_or(0));
+    let mut list = column![];
+    for (offset, item) in shown.iter().enumerate() {
+        let index = first + offset;
+        let current = selected == Some(index);
+        let mut line = row![
+            text(&item.text)
+                .size(COMPLETION_TEXT)
+                .wrapping(Wrapping::None)
+                .width(name_w)
+                .style(move |t: &Theme| text::Style { color: current.then(|| t.palette().primary) })
+        ];
+        if args_w > 0.0 {
+            line = line.push(text(&item.args).size(COMPLETION_TEXT).wrapping(Wrapping::None).width(args_w).style(muted_text));
+        }
+        if !item.about.is_empty() {
+            line = line.push(emoji_text(&item.about).size(COMPLETION_TEXT).wrapping(Wrapping::None).style(muted_text));
+        }
+        let line = container(line).padding([3.0, 8.0]).width(Length::Fill).style(move |t: &Theme| container::Style {
+            background: current.then(|| t.palette().primary.scale_alpha(0.18).into()),
+            border: iced::border::rounded(3.0),
+            ..Default::default()
+        });
+        list = list.push(mouse_area(line).on_press(Message::PickCompletion(index)).interaction(Interaction::Pointer));
+    }
+    if items.len() > COMPLETION_ROWS {
+        let position = selected.map_or(String::new(), |i| format!("{}/", i + 1));
+        list = list.push(container(text(format!("{position}{}", items.len())).size(12).style(muted_text)).padding([2.0, 8.0]));
+    }
+    let popup = container(list).padding(4).max_width(720).style(|t: &Theme| {
+        let p = t.palette();
+        container::Style {
+            background: Some(p.background.into()),
+            border: iced::border::rounded(6.0).color(p.text.scale_alpha(0.2)).width(1.0),
+            shadow: iced::Shadow { color: Color::BLACK.scale_alpha(0.35), offset: Vector::new(0.0, 2.0), blur_radius: 12.0 },
+            ..Default::default()
+        }
+    });
+    Some(
+        container(popup)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::End)
+            .padding(iced::Padding { left: 6.0, bottom: 4.0, ..Default::default() })
+            .into(),
+    )
 }
 
 /// Secondary text: the text color, faded. Readable on the background and
