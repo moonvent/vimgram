@@ -36,6 +36,9 @@ viewer = "side"         # optional: photos and videos open beside the chat, not 
 clock = "12h"           # optional: times as 9:05 PM instead of 21:05
 font_size = 20          # optional: message text size (15 by default), the rest of
                         # the window grows along with it; :font 20 tries one
+font = "Inter"          # optional: UI family (Inter if installed, else system sans-serif)
+                        # "dyslexic" uses bundled OpenDyslexic
+                        # "default" or "system" uses system sans-serif
 ```
 
 Never commit or share these: they identify your app to Telegram.
@@ -137,6 +140,9 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `:search word`, `:folder name`, `:theme name`, `:speed 1.5`, `:42` | commands |
 | `:autostart [on\|off]` | start with the session, in the tray (off by default) |
 | `gb`, `:bionic [on\|off]` | bionic reading: the first letters of every word in messages bold and the rest a bit faded, for the eye to skim on; remembered |
+| `:font` | show the current family and message text size |
+| `:font 20` | change the size for this session |
+| `:font Inter`, `:font Noto Sans`, `:font dyslexic`, `:font default` | switch the typeface for this session (OpenDyslexic is bundled); `font` in the config keeps one |
 | `:cleancache [days]` | delete cached media unused for that many days (default 7; also done weekly) |
 | `:restart` | close and start again: after a rebuild, the new binary |
 | `:help` | key summary |

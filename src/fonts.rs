@@ -1,4 +1,4 @@
-//! Emoji rendering.
+//! UI typefaces and emoji rendering.
 //!
 //! iced draws text with cosmic-text + swash, which renders bitmap (CBDT)
 //! and COLRv0 color fonts but not COLRv1. Fedora and others now ship Noto
@@ -6,10 +6,70 @@
 //! that can't be drawn are dropped from the font database and a drawable
 //! emoji font is loaded instead.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use iced::Font;
-use iced::advanced::graphics::text::cosmic_text::fontdb;
+use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+
+const DYSLEXIC: &str = "OpenDyslexic";
+const DYSLEXIC_FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/OpenDyslexic-Regular.otf"),
+    include_bytes!("../assets/fonts/OpenDyslexic-Bold.otf"),
+    include_bytes!("../assets/fonts/OpenDyslexic-Italic.otf"),
+    include_bytes!("../assets/fonts/OpenDyslexic-Bold-Italic.otf"),
+];
+
+pub struct Typeface {
+    pub family: String,
+    system: String,
+}
+
+impl Typeface {
+    /// The family from the config, else Inter when installed, else the
+    /// system's; also names a requested family that isn't installed.
+    pub fn startup(requested: Option<&str>) -> (Self, Option<String>) {
+        let mut fonts = font_system().write().expect("Write font system");
+        let db = fonts.raw().db_mut();
+        let system = db.family_name(&fontdb::Family::SansSerif).to_owned();
+        let chosen = requested.and_then(|name| resolve_family(db, name, &system));
+        let unknown = requested.filter(|_| chosen.is_none()).map(str::to_owned);
+        let family = chosen.or_else(|| find_family(db, "Inter")).unwrap_or_else(|| system.clone());
+        db.set_sans_serif_family(family.clone());
+        (Self { family, system }, unknown)
+    }
+
+    /// Switch to `name` (`dyslexic` and `default` too) while running;
+    /// `None` when no such family is installed.
+    pub fn set(&mut self, name: &str) -> Option<&str> {
+        let mut fonts = font_system().write().expect("Write font system");
+        let family = resolve_family(fonts.raw().db(), name, &self.system)?;
+        fonts.raw().db_mut().set_sans_serif_family(family.clone());
+        // iced reshapes every paragraph once the font system's version
+        // changes, and only loading a font raises it: an empty one loads
+        // nothing.
+        fonts.load_font(Cow::Owned(Vec::new()));
+        self.family = family;
+        Some(&self.family)
+    }
+}
+
+fn resolve_family(db: &fontdb::Database, name: &str, system: &str) -> Option<String> {
+    let name = match name.to_lowercase().as_str() {
+        "default" | "system" => return Some(system.to_owned()),
+        "dyslexic" => DYSLEXIC,
+        _ => name,
+    };
+    find_family(db, name)
+}
+
+fn find_family(db: &fontdb::Database, name: &str) -> Option<String> {
+    let wanted = name.to_lowercase();
+    db.faces()
+        .flat_map(|face| &face.families)
+        .find(|(family, _)| family.to_lowercase() == wanted)
+        .map(|(family, _)| family.clone())
+}
 
 /// The color emoji font loaded by `setup`. Emoji have to ask for it: plain
 /// fonts like DejaVu Sans have outline versions of some (😁, 😎, ❤, ⚡)
@@ -63,15 +123,17 @@ fn bundled_font_path() -> Option<PathBuf> {
     Some(exe.parent()?.parent()?.join("fonts/NotoColorEmoji.ttf"))
 }
 
-/// Fix emoji in iced's global font system. Call before the first frame.
+/// Load UI fonts and fix emoji before the first frame.
 pub fn setup() -> Result<(), String> {
+    let mut fonts = font_system().write().map_err(|_| "font system poisoned".to_string())?;
+    for bytes in DYSLEXIC_FONTS {
+        fonts.load_font(Cow::Borrowed(bytes));
+    }
+
     let path = emoji_font_path();
     let bytes = std::fs::read(&path)
         .or_else(|e| bundled_font_path().and_then(|p| std::fs::read(p).ok()).ok_or(e))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut fonts = iced::advanced::graphics::text::font_system()
-        .write()
-        .map_err(|_| "font system poisoned".to_string())?;
     remove_undrawable(fonts.raw().db_mut());
     fonts.load_font(bytes.into());
     Ok(())
@@ -144,6 +206,47 @@ mod tests {
     use iced::advanced::graphics::text::cosmic_text::{
         Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
     };
+
+    #[test]
+    fn bundled_typeface_shapes_without_system_fonts() {
+        let mut db = fontdb::Database::new();
+        for bytes in DYSLEXIC_FONTS {
+            db.load_font_data(bytes.to_vec());
+        }
+        assert_eq!(resolve_family(&db, "DySlExIc", "System").as_deref(), Some(DYSLEXIC));
+        assert_eq!(resolve_family(&db, "oPeNdYsLeXiC", "System").as_deref(), Some(DYSLEXIC));
+        assert_eq!(resolve_family(&db, "DEFAULT", "System").as_deref(), Some("System"));
+        assert_eq!(resolve_family(&db, "Inter", "System"), None);
+
+        let size = crate::view::TEXT;
+        let shape = |fonts: &mut FontSystem, text: &str, attrs: Attrs<'_>| {
+            let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.5));
+            buffer.set_text(fonts, text, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(fonts, false);
+            let glyph = &buffer.layout_runs().next().unwrap().glyphs[0];
+            assert_ne!(glyph.glyph_id, 0, "{text}");
+            (glyph.font_id, glyph.w)
+        };
+        db.set_sans_serif_family(DYSLEXIC);
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        for weight in [fontdb::Weight::NORMAL, fontdb::Weight::BOLD] {
+            for style in [fontdb::Style::Normal, fontdb::Style::Italic] {
+                let (id, _) = shape(&mut fonts, "Я", Attrs::new().weight(weight).style(style));
+                let face = fonts.db().face(id).unwrap();
+                assert_eq!(face.style, style);
+                assert_eq!(face.weight.0 >= fontdb::Weight::BOLD.0, weight == fontdb::Weight::BOLD);
+            }
+        }
+        let (_, ch) = shape(&mut fonts, "0", Attrs::new());
+        eprintln!("{DYSLEXIC} at {size} px: {ch:.3} px/ch");
+
+        let mut fonts = FontSystem::new();
+        if let Some(inter) = find_family(fonts.db(), "Inter") {
+            fonts.db_mut().set_sans_serif_family(inter);
+            let (_, ch) = shape(&mut fonts, "0", Attrs::new());
+            eprintln!("Inter at {size} px: {ch:.3} px/ch");
+        }
+    }
 
     #[test]
     fn reads_table_directory() {

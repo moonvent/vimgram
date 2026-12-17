@@ -15,7 +15,7 @@ use crate::config::{self, Config};
 use crate::clipboard::{self, Clip};
 use crate::feed::{self, Stack};
 use crate::emoji::{self, Picker, React};
-use crate::{autostart, document, export, icon, instance, notify, nvim, tray};
+use crate::{autostart, document, export, fonts, icon, instance, notify, nvim, tray};
 use crate::media::{self, Kind, Loaded, Shared, Store};
 use crate::player::{self, Audio, Movie, SpeedKind, Speeds};
 use crate::tg::{
@@ -80,7 +80,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :attach  :export  :date 01.05.2024  \
-                    gb/:bionic bold word starts  :folder  :theme  :font 20  :autostart  :cleancache  :restart  :q";
+                    gb/:bionic bold word starts  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -681,8 +681,8 @@ impl OpenChat {
     }
 
     /// Height of message `i` in the list: as laid out, else estimated.
-    pub fn item_height(&self, i: usize, width: f32) -> f32 {
-        self.known_height(i, width).unwrap_or_else(|| view::item_height(&self.msgs, i, width))
+    pub fn item_height(&self, i: usize, width: f32, text_max_width: f32) -> f32 {
+        self.known_height(i, width).unwrap_or_else(|| view::item_height(&self.msgs, i, width, text_max_width))
     }
 
     pub fn known_height(&self, i: usize, width: f32) -> Option<f32> {
@@ -693,8 +693,8 @@ impl OpenChat {
     }
 
     /// The messages placed to the pixel, under a screen `height` tall.
-    pub fn stack(&self, width: f32, height: f32) -> Stack {
-        Stack::new((0..self.msgs.len()).map(|i| self.item_height(i, width)), height)
+    pub fn stack(&self, width: f32, height: f32, text_max_width: f32) -> Stack {
+        Stack::new((0..self.msgs.len()).map(|i| self.item_height(i, width, text_max_width)), height)
     }
 
     /// Where the bottom of the screen is in `stack`.
@@ -1101,6 +1101,9 @@ pub struct App {
     pub bionic: bool,
     pub status: Option<Status>,
     pub theme: Theme,
+    typeface: fonts::Typeface,
+    /// Advance of `0` in the message font at `view::TEXT`.
+    pub message_ch: f32,
     /// Of the whole window, from the font size (`:font`).
     scale: f32,
     pub size: Size,
@@ -1212,6 +1215,8 @@ impl App {
         };
         let viewer_side = cfg.viewer == config::ViewerMode::Side;
         let scale = font_scale(cfg.font_size);
+        let (typeface, unknown_font) = fonts::Typeface::startup(cfg.font.as_deref());
+        let message_ch = view::measure_ch();
         config::set_clock(cfg.clock);
         clipboard::clean_old_pastes();
         let archive = Archive::open(config::dirs().data_dir().join("archive.sqlite")).ok();
@@ -1295,6 +1300,8 @@ impl App {
             bionic: config::load_bionic(),
             status: None,
             theme: theme.clone().unwrap_or(Theme::TokyoNight),
+            typeface,
+            message_ch,
             scale,
             size: Size::new(1200.0, 800.0),
             window: None,
@@ -1322,6 +1329,9 @@ impl App {
         };
         if let Err(e) = theme {
             app.error(e);
+        }
+        if let Some(name) = unknown_font {
+            app.error(format!("No font named {name}"));
         }
         let window = if hidden && app.cfg.tray { Task::none() } else { app.open_window() };
         (app, Task::batch([Task::perform(tg::start(), Message::Done), window]))
@@ -1498,7 +1508,7 @@ impl App {
     pub fn feed(&self) -> Option<(Stack, f32)> {
         let open = self.open.as_ref().filter(|o| !o.msgs.is_empty())?;
         let (width, height) = self.viewport();
-        let stack = open.stack(width, height);
+        let stack = open.stack(width, height, view::text_max_width(self));
         let y = open.scrolled(&stack);
         Some((stack, y))
     }
@@ -3108,6 +3118,7 @@ impl App {
             return Task::none();
         }
         let (width, height) = self.viewport();
+        let text_max_width = view::text_max_width(self);
         let Some(open) = self.open.as_mut().filter(|o| o.id == msg.chat_id) else {
             return Task::none();
         };
@@ -3138,7 +3149,7 @@ impl App {
             // The newest message was on screen: keep it there, and the cursor
             // with it if it would scroll away.
             open.show_at_bottom(last);
-            let stack = open.stack(width, height);
+            let stack = open.stack(width, height, text_max_width);
             open.cursor = stack.follow(open.scrolled(&stack), open.cursor);
         }
         if incoming { self.view_messages(chat_id, vec![id]) } else { Task::none() }
@@ -5816,9 +5827,16 @@ impl App {
             },
             ("font", Some(value)) => match value.parse::<f32>() {
                 Ok(size) if FONT_SIZES.contains(&size) => self.set_font_size(size),
-                _ => self.error("Font size must be between 8 and 40"),
+                Ok(_) => self.error("Font size must be between 8 and 40"),
+                Err(_) => match self.typeface.set(value).map(str::to_owned) {
+                    Some(family) => {
+                        self.message_ch = view::measure_ch();
+                        self.info(format!("Font {family}"));
+                    }
+                    None => self.error(format!("No font named {value}")),
+                },
             },
-            ("font", None) => self.info(format!("Font size {}", (self.scale * view::TEXT).round())),
+            ("font", None) => self.info(format!("Font {}, size {}", self.typeface.family, (self.scale * view::TEXT).round())),
             ("volume", None) => self.info(format!("Volume {}", player::fmt_volume(self.volume))),
             (n, None) if n.parse::<usize>().is_ok() => {
                 let line = n.parse::<usize>().unwrap_or(1).max(1) - 1;

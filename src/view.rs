@@ -40,7 +40,10 @@ const KEY_GAP: &str = "   ";
 const READ_CURSOR_ALPHA: f32 = 0.55;
 /// Bionic reading: the rest of a word after its bold head.
 const BIONIC_TAIL_ALPHA: f32 = 0.7;
-const LINE_H: f32 = TEXT * 1.35;
+const MSG_LINE_HEIGHT: f32 = 1.5;
+const LINE_H: f32 = TEXT * MSG_LINE_HEIGHT;
+const COMPOSE_LINE_H: f32 = TEXT * 1.35;
+const BUBBLE_PAD_X: f32 = 10.0;
 const MSG_PAD_X: f32 = 16.0;
 const MSG_SPACING: f32 = 2.0;
 /// The ↓ button that brings a scrolled-up chat back to its newest messages.
@@ -158,7 +161,7 @@ pub fn compose_lines(text: &str, width: f32) -> usize {
 
 fn compose_height(input: &Input, width: f32, banner: bool) -> f32 {
     let lines = compose_lines(input.as_str(), width).clamp(1, MAX_COMPOSE_LINES);
-    20.0 + lines as f32 * LINE_H + if banner { BANNER_H } else { 0.0 }
+    20.0 + lines as f32 * COMPOSE_LINE_H + if banner { BANNER_H } else { 0.0 }
 }
 
 fn chat_body_height(size: Size, pinned: bool, player: bool) -> f32 {
@@ -183,7 +186,7 @@ pub fn messages_viewport(
     let compose = compose_height(compose, compose_text_width(size, emoji, side), banner);
     let stickers = if stickers { STICKER_SUGGESTIONS_H + 1.0 } else { 0.0 };
     let height = chat_body_height(size, pinned, player) - 1.0 - compose - stickers - LIST_BOTTOM;
-    (width.max(100.0), height.max(LINE_H))
+    (width.max(100.0), height.max(COMPOSE_LINE_H))
 }
 
 /// On-screen size of a single media item: scaled down to fit, never up.
@@ -300,11 +303,13 @@ fn display_width(line: &str) -> usize {
     line.chars().map(|c| if (c as u32) < 0x2e80 { 1 } else { 2 }).sum()
 }
 
-/// Deliberately pessimistic height estimate, so whatever we consider
-/// visible fits. Media sizes are exact.
-/// Screen lines a text of the message takes.
+pub fn text_max_width(app: &App) -> f32 {
+    72.0 * app.message_ch
+}
+
+/// Estimate screen lines before the message has been laid out.
 fn text_lines(text: &str, width: f32) -> usize {
-    let per_line = ((width - 20.0) / (TEXT * 0.6)).max(10.0) as usize;
+    let per_line = (width / (TEXT * 0.6)).max(1.0) as usize;
     if text.is_empty() {
         0
     } else {
@@ -320,19 +325,21 @@ fn earlier_versions(m: &Msg) -> &[Version] {
     }
 }
 
-pub fn message_height(m: &Msg, width: f32) -> f32 {
-    let lines = text_lines(&m.text, width);
+fn message_height(m: &Msg, width: f32, text_max_width: f32) -> f32 {
+    let body_width = width - 2.0 * BUBBLE_PAD_X;
+    let lines = text_lines(&m.text, body_width.min(text_max_width));
     let reply = if m.reply_to.is_some() { REPLY_H } else { 0.0 };
     let reply = reply + if m.forward.is_some() { FORWARD_H } else { 0.0 };
-    let per_row = ((width - 20.0) / REACTION_W).max(1.0) as usize;
+    let per_row = (body_width / REACTION_W).max(1.0) as usize;
     // Rows of chips, the padding above them and the column spacing.
     let rows = m.reactions.len().div_ceil(per_row);
     let reactions = if rows == 0 { 0.0 } else { rows as f32 * REACTIONS_H + 2.0 };
     let preview = m.preview.as_ref().map_or(0.0, |p| preview_height(p, width));
     let comments = if m.comments.is_some() { COMMENTS_H } else { 0.0 };
+    let version_width = (body_width - VERSION_INDENT).min(text_max_width);
     let versions: f32 = earlier_versions(m)
         .iter()
-        .map(|v| VERSION_HEAD_H + text_lines(&v.text, width - VERSION_INDENT) as f32 * LINE_H + VERSION_GAP)
+        .map(|v| VERSION_HEAD_H + text_lines(&v.text, version_width).max(1) as f32 * LINE_H + VERSION_GAP)
         .sum();
     16.0 + 18.0 + reply + media_block_height(&m.media, width) + lines as f32 * LINE_H + versions + preview + reactions
         + comments
@@ -362,7 +369,7 @@ pub fn starts_block(msgs: &[Msg], i: usize) -> bool {
 }
 
 /// Height of message `i` in the list, with its date separator or line.
-pub fn item_height(msgs: &[Msg], i: usize, width: f32) -> f32 {
+pub fn item_height(msgs: &[Msg], i: usize, width: f32, text_max_width: f32) -> f32 {
     let separator = if starts_day(msgs, i) {
         DAY_H
     } else if starts_block(msgs, i) {
@@ -370,7 +377,7 @@ pub fn item_height(msgs: &[Msg], i: usize, width: f32) -> f32 {
     } else {
         0.0
     };
-    message_height(&msgs[i], width) + separator
+    message_height(&msgs[i], width, text_max_width) + separator
 }
 
 /// "Today", "Yesterday", "Monday, 13 October", "2 March 2024".
@@ -582,11 +589,13 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
         }
     }
     let deleted = m.deleted;
-    rich_text(spans)
+    let shown = rich_text(spans)
         .size(TEXT)
+        .line_height(MSG_LINE_HEIGHT)
+        .wrapping(Wrapping::WordOrGlyph)
         .style(move |t: &Theme| if deleted { muted_text(t) } else { text::Style::default() })
-        .on_link_click(Message::OpenLink)
-        .into()
+        .on_link_click(Message::OpenLink);
+    container(shown).max_width(text_max_width(app)).into()
 }
 
 fn muted(theme: &Theme) -> Color {
@@ -1521,7 +1530,7 @@ fn business_hours(hours: &tdlib_rs::types::BusinessOpeningHours) -> String {
 /// list is scrolled to (or gliding through on the way there).
 fn message_list<'a>(app: &'a App, open: &'a OpenChat, selected: Option<usize>) -> Element<'a, Message> {
     let (width, height) = app.viewport();
-    let stack = open.stack(width, height);
+    let stack = open.stack(width, height, text_max_width(app));
     let y = open.drawn_at(&stack);
     let (bottom, shift) = stack.anchor(y);
     // Heights not laid out yet are estimates, too large as a rule: lay out
@@ -2308,7 +2317,7 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
     }
     let earlier = earlier_versions(m);
     if !earlier.is_empty() {
-        body = body.push(versions_view(earlier));
+        body = body.push(versions_view(app, earlier));
     }
     if let Some(preview) = &m.preview {
         body = body.push(preview_card(app, preview, width));
@@ -2340,7 +2349,7 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
     let typing = matches!(app.mode, Mode::Insert | Mode::Text);
     let (selected, visual) = (selected && !typing, visual || selected && typing);
     let bubble = container(body)
-        .padding(iced::Padding { top: 6.0, bottom: 10.0, left: 10.0, right: 10.0 })
+        .padding(iced::Padding { top: 6.0, bottom: 10.0, left: BUBBLE_PAD_X, right: BUBBLE_PAD_X })
         .width(Length::Fill)
         .style(move |t: &Theme| message_style(t, selected, visual));
     let channel = app.chats.get(&m.chat_id).is_some_and(|c| c.kind == ChatKind::Channel);
@@ -2369,17 +2378,21 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
 
 /// The texts an edited message had before, oldest first, each with when it
 /// was written (`gh`).
-fn versions_view<'a>(earlier: &[Version]) -> Element<'a, Message> {
+fn versions_view<'a>(app: &App, earlier: &[Version]) -> Element<'a, Message> {
     let italic = Font { style: font::Style::Italic, ..Font::DEFAULT };
     let mut list = column![].spacing(VERSION_GAP);
+    let max_width = text_max_width(app);
     for (i, v) in earlier.iter().enumerate() {
         let when = if i == 0 { "sent" } else { "edited" };
         let shown: Element<_> = if v.text.is_empty() {
-            text("no text").size(TEXT).font(italic).style(muted_text).into()
+            text("no text").size(TEXT).line_height(MSG_LINE_HEIGHT).font(italic).style(muted_text).into()
         } else {
-            emoji_text(&v.text).size(TEXT).style(muted_text).into()
+            emoji_text(&v.text).size(TEXT).line_height(MSG_LINE_HEIGHT).wrapping(Wrapping::WordOrGlyph).style(muted_text).into()
         };
-        list = list.push(column![text(format!("{when} {}", fmt_time(v.at as i32, false))).size(12).style(muted_text), shown]);
+        list = list.push(column![
+            text(format!("{when} {}", fmt_time(v.at as i32, false))).size(12).style(muted_text),
+            container(shown).max_width(max_width),
+        ]);
     }
     container(list).padding(iced::Padding { left: VERSION_INDENT, top: 2.0, ..Default::default() }).into()
 }
@@ -2687,6 +2700,16 @@ fn compose_paragraph(content: &str, width: f32) -> iced::advanced::graphics::tex
     })
 }
 
+/// The advance used for `ch` also follows the generic sans-serif mapping.
+pub fn measure_ch() -> f32 {
+    compose_paragraph("0", f32::INFINITY).buffer().layout_runs().next()
+        .and_then(|run| run.glyphs.first())
+        .filter(|glyph| glyph.glyph_id != 0)
+        .map(|glyph| glyph.w)
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or(TEXT * 0.55)
+}
+
 /// The screen line (cosmic-text's layout run) the cursor at byte `at` is
 /// on, its x there and the width of the letter under it (0 at the end of
 /// a line).
@@ -2796,7 +2819,7 @@ fn channel_bar(app: &App, chat: &Chat) -> Element<'static, Message> {
     container(with_keys(app, "Channel".into(), muted(&app.theme), &keys).size(TEXT))
         .padding([10.0, MSG_PAD_X])
         .width(Length::Fill)
-        .height(20.0 + LINE_H)
+        .height(20.0 + COMPOSE_LINE_H)
         .align_y(Alignment::Center)
         .into()
 }
@@ -2874,7 +2897,7 @@ fn compose(app: &App) -> Element<'_, Message> {
             .id(COMPOSE_ID)
             .direction(Direction::Vertical(Scrollbar::hidden()))
             .width(Length::Fill)
-            .height(lines as f32 * LINE_H)
+            .height(lines as f32 * COMPOSE_LINE_H)
             .into()
     };
     let mut body = column![].width(Length::Fill);
@@ -3358,6 +3381,17 @@ mod tests {
     }
 
     #[test]
+    fn message_estimate_caps_current_text_and_versions() {
+        let mut msg = msg_at(1, 0);
+        msg.text = "x".repeat(32);
+        msg.versions.push(Version { at: 0, text: "y".repeat(32) });
+        let cap = 20.0 * TEXT * 0.6;
+        let width = 800.0;
+        assert_eq!(message_height(&msg, width, cap), message_height(&msg, width, width) + 2.0 * LINE_H);
+        assert_eq!(message_height(&msg, 160.0, cap), message_height(&msg, 160.0, width));
+    }
+
+    #[test]
     fn days_are_separated() {
         let noon = Local::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
         let unix = |dt: chrono::NaiveDateTime| dt.and_local_timezone(Local).unwrap().timestamp() as i32;
@@ -3372,8 +3406,8 @@ mod tests {
         assert!(fmt_day(unix(long_ago)).ends_with(&long_ago.format("%Y").to_string()), "older years show the year");
         // The separator is part of the height used for layout.
         let width = 500.0;
-        assert_eq!(item_height(&msgs, 2, width), message_height(&msgs[2], width) + DAY_H);
-        assert_eq!(item_height(&msgs, 3, width), message_height(&msgs[3], width));
+        assert_eq!(item_height(&msgs, 2, width, width), message_height(&msgs[2], width, width) + DAY_H);
+        assert_eq!(item_height(&msgs, 3, width, width), message_height(&msgs[3], width, width));
         // A new day also shows the sender's avatar again.
         assert!(starts_run(&msgs, 2));
         assert!(!starts_run(&msgs, 3));
@@ -3387,7 +3421,7 @@ mod tests {
         let starts: Vec<bool> = (0..chat.len()).map(|i| starts_block(&chat, i)).collect();
         assert_eq!(starts, [false, false, true], "an hour of silence starts a block");
         let width = 500.0;
-        assert_eq!(item_height(&chat, 2, width), message_height(&chat[2], width) + BLOCK_H);
+        assert_eq!(item_height(&chat, 2, width, width), message_height(&chat[2], width, width) + BLOCK_H);
         // Every channel post is separated, but the first of a day gets the date only.
         let post = |id, date| Msg { sender: Sender::Chat(1), ..msg_at(id, date) };
         let channel = [post(1, t), post(2, t + 60)];

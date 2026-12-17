@@ -36,6 +36,9 @@ pub struct Config {
     /// along with it.
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    /// UI family. Defaults to Inter when installed, otherwise the system sans-serif.
+    #[serde(default)]
+    pub font: Option<String>,
     /// Times as 9:05 PM (`"12h"`) or 21:05 (`"24h"`).
     #[serde(default)]
     pub clock: Clock,
