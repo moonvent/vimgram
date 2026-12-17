@@ -135,6 +135,10 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `:date 01.05.2024` (`01.05`, `2024-05-01`, `yesterday`) | jump to a day |
 | `:silent`, `Alt-Enter` in insert mode | send the composed message without sound (marked `silent` once sent) |
 | `:later 21:00` (`+30m`, `+2h`, `01.11 09:00`) | schedule the composed message |
+| `:poll Question \| A \| B \| C` | send a poll (2–10 options); `-m` allows several answers, `-p` makes it public: `:poll -m -p Lunch? \| Pizza \| Sushi` |
+| `:quiz Question \| *Right \| Wrong \| ? Why` | send a quiz: `*` marks the right option, an optional last part `? …` is the explanation |
+| `:vote 2`, `:vote 1 3`, `:vote` | vote on the poll under the cursor (Enter types `:vote `), vote for several options, or take the vote back |
+| `:stoppoll` | close your own poll under the cursor |
 | `:export [path]` | export the chat to PDF (default `~/Documents/vimgram/`) |
 | `:posts [query]` | also find posts of public channels for the chat filter (or `query`), below the other results; Telegram allows a few free searches a day, none paid |
 | `:search word`, `:folder name`, `:theme name`, `:speed 1.5`, `:42` | commands |

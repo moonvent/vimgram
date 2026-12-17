@@ -79,7 +79,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
-                    Alt-Enter silent  :later 21:00  :silent  :attach  :export  :date 01.05.2024  \
+                    Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
@@ -174,6 +174,10 @@ pub enum Message {
     },
     /// Click on "edited": show or hide how the message was edited.
     ToggleVersions(i64),
+    /// Click on option `1` (0-based) of the poll of message `0`.
+    PollOption(i64, usize),
+    /// Click on "Vote": give the options picked in a multiple-answer poll.
+    PollVote(i64),
     Pinned {
         chat_id: i64,
         result: Result<Vec<Msg>, String>,
@@ -1075,6 +1079,8 @@ pub struct App {
     compose_seen: (usize, usize),
     /// Messages whose spoilers were shown (Enter or a click).
     pub revealed: HashSet<i64>,
+    /// Options picked (0-based) in polls with several answers, not voted yet, by message id.
+    pub poll_picks: HashMap<i64, Vec<i32>>,
     pub compose: Compose,
     pub forward: Option<Forward>,
     /// Where `gf`, `gu` or opening another chat jumped from (chat,
@@ -1284,6 +1290,7 @@ impl App {
             input: Input::default(),
             compose_seen: (0, 0),
             revealed: HashSet::new(),
+            poll_picks: HashMap::new(),
             compose: Compose::New,
             forward: None,
             jumps: Vec::new(),
@@ -2283,6 +2290,11 @@ impl App {
                 }
                 Task::none()
             }
+            Message::PollOption(id, option) => return self.poll_click(id, option),
+            Message::PollVote(id) => {
+                let picks = self.poll_picks.get(&id).cloned().unwrap_or_default();
+                return self.vote(id, picks);
+            }
             Message::ToggleVersions(id) => {
                 self.select_message(id);
                 self.toggle_versions()
@@ -2975,6 +2987,9 @@ impl App {
                     msg.styles = tg::content_styles(&u.new_content, &msg.text);
                     msg.spoiler = tg::media_spoiler(&u.new_content);
                     msg.preview = tg::link_preview(&u.new_content);
+                    // Votes arrive here too: the poll is replaced, and it is no edit
+                    // (`editable` is false for it, `edited` stays as it was).
+                    msg.poll = tg::poll(&u.new_content);
                     let msg = msg.clone();
                     self.archive_save(std::slice::from_ref(&msg));
                     // The history shown gets the new text too.
@@ -5734,6 +5749,93 @@ impl App {
         Task::none()
     }
 
+    /// A click on an option: votes for a single-answer poll, picks or drops
+    /// it in one with several answers.
+    fn poll_click(&mut self, msg_id: i64, option: usize) -> Task<Message> {
+        let Some(poll) = self.poll_of(msg_id).filter(|p| p.open() && !p.voted()) else {
+            return Task::none();
+        };
+        let option = option as i32;
+        if !poll.multiple() {
+            return self.vote(msg_id, vec![option]);
+        }
+        let picks = self.poll_picks.entry(msg_id).or_default();
+        match picks.iter().position(|&p| p == option) {
+            Some(at) => {
+                picks.remove(at);
+            }
+            None => picks.push(option),
+        }
+        Task::none()
+    }
+
+    fn poll_of(&self, msg_id: i64) -> Option<&tg::Poll> {
+        let open = self.open.as_ref()?;
+        open.msgs.get(open.position(msg_id)?)?.poll.as_ref()
+    }
+
+    /// Give these 0-based options as the answer; none takes the vote back.
+    fn vote(&mut self, msg_id: i64, options: Vec<i32>) -> Task<Message> {
+        let Some(chat_id) = self.open.as_ref().map(|o| o.id) else {
+            return Task::none();
+        };
+        self.poll_picks.remove(&msg_id);
+        Task::perform(tg::set_poll_answer(chat_id, msg_id, options), Message::Done)
+    }
+
+    /// `:vote 2` or `:vote 1 3` (1-based) on the poll under the cursor; no number retracts.
+    fn vote_command(&mut self, numbers: &str) -> Task<Message> {
+        let Some(m) = self.focused_message() else {
+            self.error("No poll here");
+            return Task::none();
+        };
+        let id = m.id;
+        match m.poll.as_ref().ok_or("No poll here".to_owned()).and_then(|p| poll_answer(p, numbers)) {
+            Ok(options) => self.vote(id, options),
+            Err(e) => {
+                self.error(e);
+                Task::none()
+            }
+        }
+    }
+
+    /// `:stoppoll`: close your own poll under the cursor.
+    fn stop_poll(&mut self) -> Task<Message> {
+        let Some(m) = self.focused_message() else {
+            self.error("No poll here");
+            return Task::none();
+        };
+        match &m.poll {
+            None => self.error("No poll here"),
+            Some(p) if p.closed => self.error("This poll is closed already"),
+            Some(_) if !m.outgoing => self.error("Only your own poll can be stopped"),
+            Some(_) => return Task::perform(tg::stop_poll(m.chat_id, m.id), Message::Done),
+        }
+        Task::none()
+    }
+
+    /// `:poll` and `:quiz`: send one to the open chat, as a reply when replying.
+    fn send_poll(&mut self, args: &str, quiz: bool) -> Task<Message> {
+        let Some(open) = &self.open else {
+            self.error("Open a chat first (Enter)");
+            return Task::none();
+        };
+        let poll = match tg::parse_poll(args, quiz) {
+            Ok(poll) => poll,
+            Err(e) => {
+                self.error(e);
+                return Task::none();
+            }
+        };
+        let chat_id = open.id;
+        let mut options = SendOptions { thread: open.thread_root(), ..SendOptions::default() };
+        if let Compose::Reply(id) = self.compose {
+            options.reply_to = Some(id);
+            self.compose = Compose::New;
+        }
+        Task::perform(tg::send_poll(chat_id, poll, options), Message::Done)
+    }
+
     fn run_command(&mut self, line: &str) -> Task<Message> {
         let line = line.trim();
         let (cmd, arg) = match line.split_once(' ') {
@@ -5821,6 +5923,11 @@ impl App {
                 }
                 None => self.error(format!("Bad time: {when} (try 21:00, +30m, +2h, 01.11 09:00)")),
             },
+            ("vote", numbers) => return self.vote_command(numbers.unwrap_or("")),
+            ("stoppoll", _) => return self.stop_poll(),
+            ("poll" | "quiz", Some(args)) => return self.send_poll(args, cmd == "quiz"),
+            ("poll", None) => self.error("Usage: :poll [-m] [-p] Question | A | B | C"),
+            ("quiz", None) => self.error("Usage: :quiz Question | *Right | Wrong | Wrong [| ? explanation]"),
             ("export", path) => return self.export(path),
             ("pin" | "pinned", _) => return self.handle(Message::JumpPinned),
             ("pins", _) => return self.handle(Message::ListPinned),
@@ -6012,6 +6119,11 @@ impl App {
                     task
                 }
                 (Focus::Messages, _) if self.focused_message().map(|m| m.id).is_some_and(|id| self.reveal(id)) => {
+                    Task::none()
+                }
+                (Focus::Messages, _) if self.focused_message().and_then(|m| m.poll.as_ref()).is_some_and(tg::Poll::open) => {
+                    self.cmdline.set("vote ");
+                    self.mode = Mode::Command;
                     Task::none()
                 }
                 (Focus::Messages, _) => {
@@ -7019,8 +7131,71 @@ fn parse_when(arg: &str, now: chrono::DateTime<chrono::Local>) -> Option<i32> {
     (at > now).then(|| i32::try_from(at.timestamp()).ok()).flatten()
 }
 
+/// The 0-based options `:vote` asks for (1-based numbers), or why not.
+fn poll_answer(poll: &tg::Poll, numbers: &str) -> Result<Vec<i32>, String> {
+    if poll.closed {
+        return Err("This poll is closed".into());
+    }
+    if !poll.open() {
+        return Err("A quiz can be answered once".into());
+    }
+    let mut options = Vec::new();
+    for word in numbers.split_whitespace() {
+        let n: usize = word.parse().map_err(|_| format!("Not an option number: {word}"))?;
+        if n == 0 || n > poll.options.len() {
+            return Err(format!("No option {n}"));
+        }
+        if !options.contains(&(n as i32 - 1)) {
+            options.push(n as i32 - 1);
+        }
+    }
+    if options.is_empty() && !poll.voted() {
+        return Err("You haven't voted: give an option number".into());
+    }
+    if options.len() > 1 && !poll.multiple() {
+        return Err("Only one answer in this poll".into());
+    }
+    Ok(options)
+}
+
 #[cfg(test)]
 mod tests {
+    fn poll(multiple: bool, chosen: &[usize]) -> tg::Poll {
+        let option = |i: usize| tg::PollOption {
+            text: format!("o{i}"),
+            voters: 0,
+            percent: 0,
+            chosen: chosen.contains(&i),
+            pending: false,
+        };
+        tg::Poll {
+            id: 1,
+            question: "q".into(),
+            options: (0..3).map(option).collect(),
+            total_voters: 0,
+            anonymous: true,
+            closed: false,
+            close_date: 0,
+            kind: tg::PollKind::Regular { multiple },
+        }
+    }
+
+    #[test]
+    fn votes_are_checked_before_they_are_sent() {
+        let single = poll(false, &[]);
+        assert_eq!(poll_answer(&single, "2"), Ok(vec![1]));
+        assert_eq!(poll_answer(&single, "1 3"), Err("Only one answer in this poll".into()));
+        assert_eq!(poll_answer(&single, "7"), Err("No option 7".into()));
+        assert_eq!(poll_answer(&single, "0"), Err("No option 0".into()));
+        assert!(poll_answer(&single, "x").is_err());
+        assert!(poll_answer(&single, "").is_err());
+        assert_eq!(poll_answer(&poll(true, &[]), "1 3 3"), Ok(vec![0, 2]));
+        // No number takes a vote back.
+        assert_eq!(poll_answer(&poll(false, &[1]), ""), Ok(vec![]));
+        let closed = tg::Poll { closed: true, ..poll(false, &[]) };
+        assert_eq!(poll_answer(&closed, "1"), Err("This poll is closed".into()));
+    }
+
     use super::*;
     use chrono::NaiveDate;
 
@@ -7145,6 +7320,7 @@ mod tests {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            poll: None,
         }
     }
 

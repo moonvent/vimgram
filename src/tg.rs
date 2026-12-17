@@ -825,6 +825,107 @@ pub async fn send_text(chat_id: i64, text: String, options: SendOptions) -> Res<
     send(chat_id, text_content(text), options).await
 }
 
+/// A poll to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPoll {
+    pub question: String,
+    pub options: Vec<String>,
+    pub anonymous: bool,
+    pub multiple: bool,
+    /// Quiz: 0-based index of the right option and the note shown after answering.
+    pub quiz: Option<(usize, String)>,
+}
+
+/// Most options TDLib's `poll_answer_count_max` allows by default.
+pub const POLL_OPTIONS_MAX: usize = 10;
+
+/// The arguments of `:poll` and `:quiz`: `[-m] [-p] Question | A | B | …`.
+/// A quiz marks the right option with a leading `*` and may end with
+/// `? explanation`.
+pub fn parse_poll(args: &str, quiz: bool) -> Result<NewPoll, String> {
+    let mut rest = args.trim();
+    let (mut multiple, mut anonymous) = (false, true);
+    loop {
+        let (word, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        match word {
+            "-m" if !quiz => multiple = true,
+            "-p" => anonymous = false,
+            _ => break,
+        }
+        rest = tail.trim_start();
+    }
+    let mut parts: Vec<String> = rest.split('|').map(|p| p.trim().to_string()).collect();
+    let mut explanation = String::new();
+    if quiz
+        && let Some(note) = parts.last().and_then(|l| l.strip_prefix('?')).map(|n| n.trim().to_string())
+    {
+        explanation = note;
+        parts.pop();
+    }
+    let question = parts.remove(0);
+    if question.is_empty() {
+        return Err("The poll needs a question".into());
+    }
+    if question.chars().count() > 255 {
+        return Err("The question is over 255 characters".into());
+    }
+    if parts.len() < 2 {
+        return Err("A poll needs at least 2 options".into());
+    }
+    if parts.len() > POLL_OPTIONS_MAX {
+        return Err(format!("A poll takes at most {POLL_OPTIONS_MAX} options"));
+    }
+    let mut right = None;
+    for (i, option) in parts.iter_mut().enumerate() {
+        if quiz && let Some(text) = option.strip_prefix('*') {
+            if right.is_some() {
+                return Err("Mark only one option with *".into());
+            }
+            right = Some(i);
+            *option = text.trim().to_string();
+        }
+        if option.is_empty() {
+            return Err("An option is empty".into());
+        }
+        if option.chars().count() > 100 {
+            return Err("An option is over 100 characters".into());
+        }
+    }
+    let quiz = match (quiz, right) {
+        (true, None) => return Err("Mark the right option with *".into()),
+        (true, Some(i)) => Some((i, explanation)),
+        _ => None,
+    };
+    Ok(NewPoll { question, options: parts, anonymous, multiple, quiz })
+}
+
+pub async fn send_poll(chat_id: i64, poll: NewPoll, options: SendOptions) -> Res<()> {
+    let text = |t: String| types::FormattedText { text: t, entities: Vec::new() };
+    let r#type = match poll.quiz {
+        Some((correct, explanation)) => enums::PollType::Quiz(types::PollTypeQuiz {
+            correct_option_id: correct as i32,
+            explanation: text(explanation),
+        }),
+        None => enums::PollType::Regular(types::PollTypeRegular { allow_multiple_answers: poll.multiple }),
+    };
+    let content = InputMessageContent::InputMessagePoll(types::InputMessagePoll {
+        question: text(poll.question),
+        options: poll.options.into_iter().map(text).collect(),
+        is_anonymous: poll.anonymous,
+        r#type,
+    });
+    send(chat_id, content, options).await
+}
+
+/// Vote for these 0-based options; none takes the vote back.
+pub async fn set_poll_answer(chat_id: i64, message_id: i64, option_ids: Vec<i32>) -> Res<()> {
+    functions::set_poll_answer(chat_id, message_id, option_ids, client()).await.map_err(err)
+}
+
+pub async fn stop_poll(chat_id: i64, message_id: i64) -> Res<()> {
+    functions::stop_poll(chat_id, message_id, client()).await.map(|_| ()).map_err(err)
+}
+
 pub async fn send_sticker(chat_id: i64, file: FileRef, emoji: String, options: SendOptions) -> Res<()> {
     let sticker = InputMessageContent::InputMessageSticker(types::InputMessageSticker {
         sticker: enums::InputFile::Id(types::InputFileId { id: file.id }),
@@ -1683,9 +1784,96 @@ pub struct Msg {
     /// The comment thread this message is in (`Thread::root`); 0: none.
     #[serde(default)]
     pub thread: i64,
+    /// The poll or quiz the message carries.
+    #[serde(default)]
+    pub poll: Option<Poll>,
     /// Every text it had, oldest first, while its history is shown (`gh`).
     #[serde(skip)]
     pub versions: Vec<Version>,
+}
+
+/// A poll as shown: the options, who voted for them, and what kind it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub options: Vec<PollOption>,
+    pub total_voters: i32,
+    pub anonymous: bool,
+    pub closed: bool,
+    /// Unix time it closes by itself; 0: never.
+    pub close_date: i32,
+    pub kind: PollKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOption {
+    pub text: String,
+    pub voters: i32,
+    pub percent: i32,
+    pub chosen: bool,
+    /// The vote is on its way to the server.
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PollKind {
+    Regular { multiple: bool },
+    /// 0-based index of the right option; the note shown once answered.
+    Quiz { correct: i32, explanation: String },
+}
+
+impl Poll {
+    /// Voted on already (a vote still on its way counts).
+    pub fn voted(&self) -> bool {
+        self.options.iter().any(|o| o.chosen || o.pending)
+    }
+
+    /// Votes can be given: not closed, and for a quiz not answered yet.
+    pub fn open(&self) -> bool {
+        !self.closed && !(matches!(self.kind, PollKind::Quiz { .. }) && self.voted())
+    }
+
+    /// Several options can be chosen.
+    pub fn multiple(&self) -> bool {
+        matches!(self.kind, PollKind::Regular { multiple: true })
+    }
+
+    /// Results are shown instead of a list to choose from.
+    pub fn show_results(&self) -> bool {
+        self.closed || self.voted()
+    }
+}
+
+/// The poll of a message.
+pub fn poll(content: &MessageContent) -> Option<Poll> {
+    let MessageContent::MessagePoll(p) = content else {
+        return None;
+    };
+    let p = &p.poll;
+    Some(Poll {
+        id: p.id,
+        question: p.question.text.clone(),
+        options: p
+            .options
+            .iter()
+            .map(|o| PollOption {
+                text: o.text.text.clone(),
+                voters: o.voter_count,
+                percent: o.vote_percentage,
+                chosen: o.is_chosen,
+                pending: o.is_being_chosen,
+            })
+            .collect(),
+        total_voters: p.total_voter_count,
+        anonymous: p.is_anonymous,
+        closed: p.is_closed,
+        close_date: p.close_date,
+        kind: match &p.r#type {
+            enums::PollType::Regular(r) => PollKind::Regular { multiple: r.allow_multiple_answers },
+            enums::PollType::Quiz(q) => PollKind::Quiz { correct: q.correct_option_id, explanation: q.explanation.text.clone() },
+        },
+    })
 }
 
 /// A text a message had, from the archive.
@@ -2052,6 +2240,7 @@ impl From<types::Message> for Msg {
             },
             text,
             versions: Vec::new(),
+            poll: poll(&m.content),
         }
     }
 }
@@ -2105,6 +2294,7 @@ impl From<Record> for Msg {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            poll: None,
         }
     }
 }
@@ -2690,5 +2880,113 @@ mod media_trouble_tests {
         let main = "[ 2][t 4][1][NetQueryDelayer.cpp:111][#1][!NetQueryDelayer]\tDelay: [Query:[id:1][tl:0x1]] [timeout:2][total_timeout:3] because of [Error : -503 : Timeout] from Session:2:main::Connect to DcId{2}";
         assert!(parse_media_trouble(session).is_none());
         assert!(parse_media_trouble(main).is_none());
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    fn text(t: &str) -> types::FormattedText {
+        types::FormattedText { text: t.into(), entities: Vec::new() }
+    }
+
+    fn content(quiz: bool) -> MessageContent {
+        let option = |t: &str, chosen| types::PollOption {
+            text: text(t),
+            voter_count: 1,
+            vote_percentage: 50,
+            is_chosen: chosen,
+            is_being_chosen: false,
+        };
+        MessageContent::MessagePoll(types::MessagePoll {
+            poll: types::Poll {
+                id: 7,
+                question: text("Tea?"),
+                options: vec![option("Yes", true), option("No", false)],
+                total_voter_count: 2,
+                recent_voter_ids: Vec::new(),
+                is_anonymous: true,
+                r#type: if quiz {
+                    enums::PollType::Quiz(types::PollTypeQuiz { correct_option_id: 1, explanation: text("Because") })
+                } else {
+                    enums::PollType::Regular(types::PollTypeRegular { allow_multiple_answers: false })
+                },
+                open_period: 0,
+                close_date: 0,
+                is_closed: false,
+            },
+        })
+    }
+
+    #[test]
+    fn a_poll_is_read_and_its_votes_are_not_edits() {
+        let poll = poll(&content(true)).unwrap();
+        assert_eq!((poll.id, poll.question.as_str(), poll.total_voters), (7, "Tea?", 2));
+        assert!(poll.options[0].chosen && !poll.options[1].chosen);
+        assert_eq!(poll.kind, PollKind::Quiz { correct: 1, explanation: "Because".into() });
+        // The sidebar text is as before, and a vote does not count as an edit.
+        assert_eq!(message_text(&content(false), false), "📊 Poll: Tea?");
+        assert!(!editable(&content(false)));
+    }
+
+    #[test]
+    fn a_quiz_can_be_answered_once_and_a_closed_poll_not_at_all() {
+        let mut quiz = poll(&content(true)).unwrap();
+        assert!(quiz.voted() && !quiz.open());
+        quiz.options[0].chosen = false;
+        assert!(quiz.open());
+        let mut regular = poll(&content(false)).unwrap();
+        assert!(regular.open() && regular.show_results());
+        regular.closed = true;
+        assert!(!regular.open());
+    }
+
+    #[test]
+    fn messages_saved_before_polls_still_load() {
+        let msg = Msg::from(Record {
+            chat_id: 1,
+            id: 2,
+            sender: Sender::User(3),
+            outgoing: false,
+            date: 0,
+            text: "x".into(),
+            deleted_at: None,
+            data: None,
+            files: Vec::new(),
+            edited_text: None,
+        });
+        let mut json: serde_json::Value = serde_json::to_value(&msg).unwrap();
+        json.as_object_mut().unwrap().remove("poll");
+        let old: Msg = serde_json::from_value(json).unwrap();
+        assert!(old.poll.is_none());
+    }
+
+    #[test]
+    fn a_poll_command_is_parsed() {
+        let p = parse_poll("-m -p Lunch? | Pizza | Sushi | Soup", false).unwrap();
+        assert_eq!(p.question, "Lunch?");
+        assert_eq!(p.options, ["Pizza", "Sushi", "Soup"]);
+        assert!(p.multiple && !p.anonymous && p.quiz.is_none());
+        let plain = parse_poll("Q | a | b", false).unwrap();
+        assert!(plain.anonymous && !plain.multiple);
+        assert!(parse_poll("Q | only", false).is_err());
+        assert!(parse_poll(" | a | b", false).is_err());
+        assert!(parse_poll("Q | a | ", false).is_err());
+        let many = format!("Q | {}", (0..11).map(|i| i.to_string()).collect::<Vec<_>>().join(" | "));
+        assert!(parse_poll(&many, false).is_err());
+        assert!(parse_poll(&format!("Q | {} | b", "x".repeat(101)), false).is_err());
+    }
+
+    #[test]
+    fn a_quiz_command_marks_the_right_answer_and_may_explain() {
+        let q = parse_poll("2+2? | 3 | *4 | 5 | ? Count again", true).unwrap();
+        assert_eq!(q.options, ["3", "4", "5"]);
+        assert_eq!(q.quiz, Some((1, "Count again".into())));
+        assert_eq!(parse_poll("Q | *a | b", true).unwrap().quiz, Some((0, String::new())));
+        assert!(parse_poll("Q | a | b", true).is_err());
+        assert!(parse_poll("Q | *a | *b", true).is_err());
+        // A star in a plain poll is just text.
+        assert_eq!(parse_poll("Q | *a | b", false).unwrap().options[0], "*a");
     }
 }

@@ -248,6 +248,56 @@ fn media_block_height(media: &[Media], width: f32) -> f32 {
     }
 }
 
+/// A poll under a message: a line of small print (kind, votes), an option
+/// (its padding, the gap after it, the bar under a result), the "Vote"
+/// button, and the space above the whole block.
+const POLL_META_H: f32 = 18.0;
+const POLL_OPTION_PAD: f32 = 3.0;
+const POLL_OPTION_GAP: f32 = 2.0;
+const POLL_BAR_H: f32 = 3.0;
+const POLL_BUTTON_H: f32 = 28.0;
+const POLL_GAP: f32 = 4.0;
+/// The number or ✓ before an option, and the percentage after it.
+const POLL_MARK_W: f32 = 28.0;
+const POLL_PERCENT_W: f32 = 48.0;
+
+/// The poll block is as wide as message text may be.
+fn poll_width(body_width: f32, text_max_width: f32) -> f32 {
+    body_width.min(text_max_width)
+}
+
+/// Text width of an option of `poll`, whose block is `width` wide.
+fn poll_option_width(poll: &tg::Poll, width: f32) -> f32 {
+    let side = if poll.show_results() { POLL_MARK_W + POLL_PERCENT_W } else { POLL_MARK_W };
+    width - side
+}
+
+fn poll_option_height(poll: &tg::Poll, option: &tg::PollOption, width: f32) -> f32 {
+    let lines = text_lines(&option.text, poll_option_width(poll, width)).max(1);
+    let bar = if poll.show_results() { POLL_BAR_H } else { 0.0 };
+    lines as f32 * LINE_H + 2.0 * POLL_OPTION_PAD + bar + POLL_OPTION_GAP
+}
+
+fn poll_button_shown(poll: &tg::Poll) -> bool {
+    poll.multiple() && poll.open() && !poll.voted()
+}
+
+fn poll_explained(poll: &tg::Poll) -> Option<&str> {
+    match &poll.kind {
+        tg::PollKind::Quiz { explanation, .. } if poll.show_results() && !explanation.is_empty() => Some(explanation),
+        _ => None,
+    }
+}
+
+fn poll_height(poll: &tg::Poll, width: f32) -> f32 {
+    let question = text_lines(&poll.question, width).max(1) as f32 * LINE_H;
+    let options: f32 = poll.options.iter().map(|o| poll_option_height(poll, o, width)).sum();
+    let button = if poll_button_shown(poll) { POLL_BUTTON_H + POLL_OPTION_GAP } else { 0.0 };
+    let explanation = poll_explained(poll).map_or(0.0, |e| text_lines(e, width).max(1) as f32 * LINE_H);
+    // The kind line, the footer, and the gaps the column puts between parts.
+    POLL_GAP + question + POLL_META_H + options + button + explanation + POLL_META_H
+}
+
 /// Link preview card: text size, its line height, the picture beside the
 /// text, padding, and the description's line limit.
 const PREVIEW_TEXT: f32 = 13.0;
@@ -327,7 +377,9 @@ fn earlier_versions(m: &Msg) -> &[Version] {
 
 fn message_height(m: &Msg, width: f32, text_max_width: f32) -> f32 {
     let body_width = width - 2.0 * BUBBLE_PAD_X;
-    let lines = text_lines(&m.text, body_width.min(text_max_width));
+    // A poll shows its question in its own block.
+    let lines = if m.poll.is_some() { 0 } else { text_lines(&m.text, body_width.min(text_max_width)) };
+    let poll = m.poll.as_ref().map_or(0.0, |p| poll_height(p, poll_width(body_width, text_max_width)));
     let reply = if m.reply_to.is_some() { REPLY_H } else { 0.0 };
     let reply = reply + if m.forward.is_some() { FORWARD_H } else { 0.0 };
     let per_row = (body_width / REACTION_W).max(1.0) as usize;
@@ -341,7 +393,7 @@ fn message_height(m: &Msg, width: f32, text_max_width: f32) -> f32 {
         .iter()
         .map(|v| VERSION_HEAD_H + text_lines(&v.text, version_width).max(1) as f32 * LINE_H + VERSION_GAP)
         .sum();
-    16.0 + 18.0 + reply + media_block_height(&m.media, width) + lines as f32 * LINE_H + versions + preview + reactions
+    16.0 + 18.0 + reply + media_block_height(&m.media, width) + lines as f32 * LINE_H + poll + versions + preview + reactions
         + comments
         + MSG_SPACING
 }
@@ -2210,6 +2262,17 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
     if m.edited {
         keys.push(("gh", if m.versions.is_empty() { "how edited" } else { "hide edits" }));
     }
+    if let Some(poll) = &m.poll {
+        if poll.open() {
+            keys.push(if poll.voted() { (":vote", "change") } else { ("Enter", "vote") });
+        }
+        if poll.voted() && poll.open() {
+            keys.push((":vote", "retract"));
+        }
+        if m.outgoing && !poll.closed {
+            keys.push((":stoppoll", "close"));
+        }
+    }
     match m.media.first() {
         Some(Media::Voice { .. } | Media::Audio { .. } | Media::Video { round: true, .. }) => keys.push(("Enter", "play")),
         Some(media) if media.viewable() => keys.push(("Enter", "open")),
@@ -2224,7 +2287,7 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
             keys.push(("r", "reply"));
         }
         keys.push(("R", "react"));
-        if m.outgoing && m.media.is_empty() {
+        if m.outgoing && m.media.is_empty() && m.poll.is_none() {
             keys.push(("e", "edit"));
         }
         keys.push(("f", "forward"));
@@ -2312,7 +2375,9 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
     if !m.media.is_empty() {
         body = body.push(container(media_block(app, m, width)).padding([MEDIA_GAP / 2.0, 0.0]));
     }
-    if !m.text.is_empty() {
+    if let Some(poll) = &m.poll {
+        body = body.push(poll_view(app, m.id, poll));
+    } else if !m.text.is_empty() {
         body = body.push(message_text(app, m));
     }
     let earlier = earlier_versions(m);
@@ -2374,6 +2439,139 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
         tooltip::Position::FollowCursor,
     )
     .into()
+}
+
+/// The question, what kind of poll it is, the options (to pick from, or
+/// with their results) and the votes. Heights follow `poll_height`.
+fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, Message> {
+    let bold = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+    let theme = &app.theme;
+    let palette = theme.palette();
+    let results = poll.show_results();
+    let picks = app.poll_picks.get(&msg_id);
+    let quiz = match &poll.kind {
+        tg::PollKind::Quiz { correct, .. } => Some(*correct),
+        tg::PollKind::Regular { .. } => None,
+    };
+    let mut kind = String::from(match (quiz.is_some(), poll.anonymous) {
+        (true, _) => "Quiz",
+        (false, true) => "Anonymous poll",
+        (false, false) => "Public poll",
+    });
+    if poll.multiple() {
+        kind.push_str(" · multiple answers");
+    }
+    if poll.closed {
+        kind.push_str(" · closed");
+    }
+    let mut block = column![
+        emoji_text(&poll.question).size(TEXT).line_height(MSG_LINE_HEIGHT).font(bold).wrapping(Wrapping::WordOrGlyph),
+        container(text(kind).size(12).style(muted_text)).height(POLL_META_H).align_y(Alignment::Center),
+    ];
+    for (i, option) in poll.options.iter().enumerate() {
+        let i32_index = i as i32;
+        let correct = quiz == Some(i32_index);
+        let wrong = quiz.is_some() && option.chosen && !correct;
+        let picked = picks.is_some_and(|p| p.contains(&i32_index));
+        let tint = move |t: &Theme| {
+            let p = t.palette();
+            if correct && (poll.closed || poll.voted()) {
+                Some(p.success)
+            } else if wrong {
+                Some(p.danger)
+            } else {
+                None
+            }
+        };
+        let body = emoji_text(&option.text)
+            .size(TEXT)
+            .line_height(MSG_LINE_HEIGHT)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .style(move |t: &Theme| text::Style { color: tint(t) });
+        let mut line = row![].align_y(Alignment::Start);
+        if results {
+            let mark = if option.chosen { "✓" } else { "" };
+            line = line
+                .push(container(text(mark).size(TEXT).style(move |t: &Theme| text::Style { color: tint(t).or(Some(t.palette().primary)) })).width(POLL_MARK_W))
+                .push(body)
+                .push(
+                    text(format!("{}%", option.percent))
+                        .size(TEXT)
+                        .width(POLL_PERCENT_W)
+                        .align_x(Alignment::End)
+                        .style(muted_text),
+                );
+        } else {
+            let mark = if option.pending { "…".to_owned() } else { (i + 1).to_string() };
+            let mark_color = if picked { palette.primary } else { muted(theme) };
+            line = line.push(container(text(mark).size(TEXT).color(mark_color)).width(POLL_MARK_W)).push(body);
+        }
+        let mut entry = column![container(line).padding([POLL_OPTION_PAD, 0.0])];
+        if results {
+            let share = option.percent.clamp(0, 100) as u16;
+            let bar_color = move |t: &Theme| tint(t).unwrap_or(t.palette().primary).scale_alpha(0.45);
+            let fill = container(space::horizontal())
+                .width(Length::FillPortion(share.max(1)))
+                .height(POLL_BAR_H)
+                .style(move |t: &Theme| container::Style {
+                    background: (share > 0).then(|| bar_color(t).into()),
+                    border: iced::border::rounded(1.5),
+                    ..Default::default()
+                });
+            let rest = space::horizontal().width(Length::FillPortion((100 - share).max(1)));
+            entry = entry.push(row![fill, rest]);
+        }
+        let entry: Element<_> = if results || !poll.open() {
+            entry.into()
+        } else {
+            let highlight = picked;
+            mouse_area(container(entry).style(move |t: &Theme| container::Style {
+                background: highlight.then(|| t.palette().primary.scale_alpha(0.12).into()),
+                border: iced::border::rounded(4.0),
+                ..Default::default()
+            }))
+            .on_press(Message::PollOption(msg_id, i))
+            .interaction(Interaction::Pointer)
+            .into()
+        };
+        block = block.push(container(entry).padding(iced::Padding { bottom: POLL_OPTION_GAP, ..Default::default() }));
+    }
+    if poll_button_shown(poll) {
+        let ready = picks.is_some_and(|p| !p.is_empty());
+        let label = text("Vote").size(14).style(move |t: &Theme| text::Style {
+            color: Some(if ready { t.palette().primary } else { t.palette().text.scale_alpha(0.4) }),
+        });
+        let button = container(label)
+            .height(POLL_BUTTON_H)
+            .padding([0.0, 14.0])
+            .align_y(Alignment::Center)
+            .style(move |t: &Theme| container::Style {
+                border: iced::border::rounded(4.0)
+                    .color(if ready { t.palette().primary } else { t.palette().text.scale_alpha(0.3) })
+                    .width(1.0),
+                ..Default::default()
+            });
+        let button: Element<_> = if ready {
+            mouse_area(button).on_press(Message::PollVote(msg_id)).interaction(Interaction::Pointer).into()
+        } else {
+            button.into()
+        };
+        block = block.push(container(button).padding(iced::Padding { bottom: POLL_OPTION_GAP, ..Default::default() }));
+    }
+    if let Some(note) = poll_explained(poll) {
+        block = block.push(emoji_text(note).size(TEXT).line_height(MSG_LINE_HEIGHT).wrapping(Wrapping::WordOrGlyph).style(muted_text));
+    }
+    let votes = match poll.total_voters {
+        0 => "No votes yet".to_owned(),
+        1 => "1 vote".to_owned(),
+        n => format!("{} votes", fmt_count(n)),
+    };
+    block = block.push(container(text(votes).size(12).style(muted_text)).height(POLL_META_H).align_y(Alignment::Center));
+    container(block)
+        .max_width(text_max_width(app))
+        .padding(iced::Padding { top: POLL_GAP, ..Default::default() })
+        .into()
 }
 
 /// The texts an edited message had before, oldest first, each with when it
@@ -3265,6 +3463,34 @@ fn status_line(app: &App) -> Element<'_, Message> {
 mod tests {
     use super::*;
 
+    fn poll(votes: bool) -> tg::Poll {
+        let option = |t: &str, chosen| tg::PollOption { text: t.into(), voters: 1, percent: 50, chosen, pending: false };
+        tg::Poll {
+            id: 1,
+            question: "Which one?".into(),
+            options: vec![option("First", votes), option("Second", false)],
+            total_voters: 2,
+            anonymous: true,
+            closed: false,
+            close_date: 0,
+            kind: tg::PollKind::Regular { multiple: false },
+        }
+    }
+
+    #[test]
+    fn a_poll_block_is_counted_in_the_height() {
+        let (before, after) = (poll(false), poll(true));
+        // Question, kind, two options, votes.
+        let options = 2.0 * (LINE_H + 2.0 * POLL_OPTION_PAD + POLL_OPTION_GAP);
+        assert_eq!(poll_height(&before, 500.0), POLL_GAP + LINE_H + POLL_META_H + options + POLL_META_H);
+        // Results have a bar under each option.
+        assert_eq!(poll_height(&after, 500.0), poll_height(&before, 500.0) + 2.0 * POLL_BAR_H);
+        let long = tg::Poll { question: "word ".repeat(100), ..poll(false) };
+        assert!(poll_height(&long, 300.0) > poll_height(&before, 300.0) + 3.0 * LINE_H);
+        let multiple = tg::Poll { kind: tg::PollKind::Regular { multiple: true }, ..poll(false) };
+        assert_eq!(poll_height(&multiple, 500.0), poll_height(&before, 500.0) + POLL_BUTTON_H + POLL_OPTION_GAP);
+    }
+
     #[test]
     fn bionic_heads_about_two_fifths() {
         fn split(text: &str) -> Vec<(&str, &str)> {
@@ -3377,6 +3603,7 @@ mod tests {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            poll: None,
         }
     }
 
