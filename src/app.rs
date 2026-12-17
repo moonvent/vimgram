@@ -1415,6 +1415,14 @@ impl App {
 
     /// Everything grows with the text. The window keeps its size on
     /// screen, so it holds less of the bigger layout.
+    /// Keep a setting changed by a command in config.toml, and say so.
+    fn remember(&mut self, key: &str, value: &str, done: String) {
+        match config::save_setting(key, value) {
+            Ok(()) => self.info(format!("{done}, saved to the config")),
+            Err(e) => self.error(format!("{done}, not saved: {e}")),
+        }
+    }
+
     fn set_font_size(&mut self, size: f32) {
         let scale = font_scale(size);
         self.size = self.size * (self.scale / scale);
@@ -6127,12 +6135,17 @@ impl App {
                 _ => self.error("Volume must be between 0 and 100"),
             },
             ("font", Some(value)) => match value.parse::<f32>() {
-                Ok(size) if FONT_SIZES.contains(&size) => self.set_font_size(size),
+                Ok(size) if FONT_SIZES.contains(&size) => {
+                    self.set_font_size(size);
+                    self.remember("font_size", &size.to_string(), format!("Font size {size}"));
+                }
                 Ok(_) => self.error("Font size must be between 8 and 40"),
                 Err(_) => match self.typeface.set(value).map(str::to_owned) {
                     Some(family) => {
                         self.message_ch = view::measure_ch();
-                        self.info(format!("Font {family}"));
+                        // `default` stays a word: the system's font may change.
+                        let saved = if matches!(value.to_lowercase().as_str(), "default" | "system") { "default" } else { &family };
+                        self.remember("font", &toml::Value::String(saved.to_owned()).to_string(), format!("Font {family}"));
                     }
                     None => self.error(format!("No font named {value}")),
                 },

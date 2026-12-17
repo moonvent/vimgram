@@ -160,6 +160,34 @@ pub fn tilde(path: &std::path::Path) -> String {
     }
 }
 
+/// Write `key = value` (`value` already TOML) into config.toml, in place of
+/// the line that sets it, so it holds after a restart.
+pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
+    let path = dirs().config_dir().join("config.toml");
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::write(&path, set_line(&raw, key, value)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `raw` with top-level `key` set to `value`: its line replaced, or a new
+/// line after the other top-level ones (before the first `[table]`).
+fn set_line(raw: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = {value}");
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let top = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let sets = |l: &str| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+    match lines[..top].iter().position(|l| sets(l)) {
+        Some(at) => lines[at] = line,
+        None => {
+            // After the last top-level setting, not after the blank lines before a table.
+            let at = lines[..top].iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+            lines.insert(at, line);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 impl Config {
     pub fn load() -> Result<Self, String> {
         let path = dirs().config_dir().join("config.toml");
@@ -171,6 +199,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_replaces_its_line_or_joins_the_top_ones() {
+        let raw = "# creds\nfont_size = 20\nfonts_dir = \"x\"\n\n[archive]\nfont = 1\n";
+        assert_eq!(set_line(raw, "font_size", "22"), "# creds\nfont_size = 22\nfonts_dir = \"x\"\n\n[archive]\nfont = 1\n");
+        assert_eq!(
+            set_line(raw, "font", "\"OpenDyslexic\""),
+            "# creds\nfont_size = 20\nfonts_dir = \"x\"\nfont = \"OpenDyslexic\"\n\n[archive]\nfont = 1\n"
+        );
+        assert_eq!(set_line("", "font", "\"A\""), "font = \"A\"\n");
+        // A commented-out line stays as it is.
+        assert_eq!(set_line("# font = \"B\"\n", "font", "\"A\""), "# font = \"B\"\nfont = \"A\"\n");
+        let set = set_line(raw, "font", "\"A\"");
+        assert!(toml::from_str::<toml::Table>(&set).is_ok());
+    }
 
     #[test]
     fn clock_from_config() {
