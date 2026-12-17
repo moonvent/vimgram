@@ -1407,7 +1407,7 @@ impl FileRef {
             id: file.id,
             width: width.max(1) as u32,
             height: height.max(1) as u32,
-            size: file.size.max(file.expected_size),
+            size: if file.size > 0 { file.size } else { file.expected_size },
         }
     }
 }
@@ -2064,6 +2064,13 @@ impl From<Record> for Msg {
         if let Some(mut msg) = r.data.as_deref().and_then(|d| serde_json::from_str::<Msg>(d).ok()) {
             let saved: HashMap<i32, &str> = r.files.iter().map(|(id, path)| (*id, path.as_str())).collect();
             for media in &mut msg.media {
+                if let Media::Video { video, .. } = media
+                    && let Some(path) = saved.get(&video.id)
+                    && let Ok(metadata) = std::fs::metadata(path)
+                    && let Ok(size) = i64::try_from(metadata.len())
+                {
+                    video.size = size;
+                }
                 media.remap_files(|id| match saved.get(&id) {
                     Some(path) => local_file_id(path),
                     None => missing_file_id(),

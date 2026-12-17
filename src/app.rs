@@ -19,7 +19,7 @@ use crate::{autostart, document, export, icon, instance, notify, nvim, tray};
 use crate::media::{self, Kind, Loaded, Shared, Store};
 use crate::player::{self, Audio, Movie, SpeedKind, Speeds};
 use crate::tg::{
-    self, ChatKind, Folder, ListKey, Media, Membership, Msg, Presence, ReactionKind, Scope, SendOptions, Sender, User,
+    self, ChatKind, FileRef, Folder, ListKey, Media, Membership, Msg, Presence, ReactionKind, Scope, SendOptions, Sender, User,
 };
 use crate::view;
 use crate::vim::{Action, History, Input, Mode, NKey, Pending, TextAction, TextPending, normalize};
@@ -868,11 +868,11 @@ enum SavedFile {
 
 /// A file on its way to or from Telegram, from TDLib's file updates.
 #[derive(Debug, Clone, Copy)]
-struct Transfer {
-    done: i64,
+pub struct Transfer {
+    pub done: i64,
     /// Bytes in all, exact or expected; 0 when unknown.
     total: i64,
-    upload: bool,
+    pub upload: bool,
 }
 
 /// Downloads smaller than this (avatars, thumbnails) come and go too fast
@@ -1022,6 +1022,8 @@ pub struct App {
     list_load: HashMap<ListKey, ListLoad>,
     /// Files being downloaded or uploaded, by file id.
     transfers: HashMap<i32, Transfer>,
+    /// Exact sizes learned after message metadata may already have been read.
+    completed_file_sizes: HashMap<i32, i64>,
     /// Chat ids shown in the sidebar: current folder, filtered, sorted.
     pub list: Vec<i64>,
     list_dirty: bool,
@@ -1285,6 +1287,7 @@ impl App {
             filter: String::new(),
             global: Global::default(),
             transfers: HashMap::new(),
+            completed_file_sizes: HashMap::new(),
             hit: None,
             pending: Pending::default(),
             text_pending: TextPending::default(),
@@ -1423,6 +1426,14 @@ impl App {
             || self.list_load.get(&self.current_list()).is_some_and(|l| l.loading)
             || self.global.loading;
         loading.then_some(Busy::Loading)
+    }
+
+    pub fn file_status(&self, file: FileRef) -> (i64, Option<Transfer>) {
+        let transfer = self.transfers.get(&file.id).copied();
+        let size = self.completed_file_sizes.get(&file.id).copied()
+            .or_else(|| transfer.map(|t| t.total).filter(|&size| size > 0))
+            .unwrap_or(file.size);
+        (size, transfer)
     }
 
     pub fn current_list(&self) -> ListKey {
@@ -3017,7 +3028,7 @@ impl App {
             }
             Update::File(u) => {
                 let file = u.file;
-                let total = file.size.max(file.expected_size);
+                let total = if file.size > 0 { file.size } else { file.expected_size };
                 if file.remote.is_uploading_active {
                     let done = file.remote.uploaded_size;
                     self.transfers.insert(file.id, Transfer { done, total, upload: true });
@@ -3026,6 +3037,18 @@ impl App {
                     self.transfers.insert(file.id, Transfer { done, total, upload: false });
                 } else {
                     self.transfers.remove(&file.id);
+                }
+                if file.local.is_downloading_completed || file.remote.is_uploading_completed {
+                    let size = if file.size > 0 {
+                        file.size
+                    } else if file.local.is_downloading_completed {
+                        file.local.downloaded_size
+                    } else {
+                        0
+                    };
+                    if size > 0 {
+                        self.completed_file_sizes.insert(file.id, size);
+                    }
                 }
                 if file.local.is_downloading_completed {
                     self.media.arrived(file.id);

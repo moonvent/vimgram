@@ -20,7 +20,7 @@ use crate::feed::Feed;
 use crate::fonts::{self, EMOJI};
 use crate::media::Loaded;
 use crate::player::{self, SpeedKind};
-use crate::tg::{self, ChatKind, Media, Membership, Msg, Presence, Preview, ReactionKind, Sender, Style, Version, fmt_count, fmt_duration, fmt_size};
+use crate::tg::{self, ChatKind, FileRef, Media, Membership, Msg, Presence, Preview, ReactionKind, Sender, Style, Version, fmt_count, fmt_duration, fmt_size};
 use crate::vim::{Input, Mode};
 
 pub const FOLDER_W: f32 = 76.0;
@@ -1753,9 +1753,21 @@ fn loading_label(loading: &str) -> String {
     }
 }
 
-/// Thumbnail, blurred mini-thumbnail or empty box, plus ▶ and duration.
+fn video_file_label(app: &App, file: FileRef) -> Option<String> {
+    let (size, transfer) = app.file_status(file);
+    let Some(transfer) = transfer else { return (size > 0).then(|| fmt_size(size)) };
+    let arrow = if transfer.upload { "↑" } else { "↓" };
+    if size > 0 {
+        let percent = 100.0 * transfer.done.clamp(0, size) as f64 / size as f64;
+        Some(format!("{} · {arrow} {:.0}%", fmt_size(size), percent.floor()))
+    } else {
+        Some(format!("{arrow} {}", fmt_size(transfer.done.max(0))))
+    }
+}
+
+/// Thumbnail, blurred mini-thumbnail or empty box, with playback and file details.
 fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> Element<'a, Message> {
-    let Media::Video { thumb, mini, duration, listened, .. } = media else {
+    let Media::Video { video, thumb, mini, duration, listened, .. } = media else {
         return placeholder(size, "", 14.0, radius);
     };
     let still = thumb.and_then(|file| app.media.image(file)).or(mini.as_ref());
@@ -1769,7 +1781,11 @@ fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> El
         None => placeholder(size, "", 14.0, radius),
     };
     let dot = if *listened { "" } else { "  ●" };
-    let label = container(text(format!("▶ {}{dot}", fmt_duration(*duration))).size(12))
+    let mut details = column![text(format!("▶ {}{dot}", fmt_duration(*duration))).size(12)];
+    if let Some(size) = video_file_label(app, *video) {
+        details = details.push(text(size).size(12).wrapping(Wrapping::None));
+    }
+    let label = container(details)
         .padding([2, 8])
         .style(|_: &Theme| container::Style {
             background: Some(Color::from_rgba8(0, 0, 0, 0.6).into()),
@@ -2522,7 +2538,7 @@ fn profile_gallery<'a>(app: &'a App, gallery: &ProfileGallery) -> Element<'a, Me
 fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
     let content: Element<_> = match app.viewer_media()? {
         Media::Photo { preview, full } => viewer_photo(app, full.id, preview.id),
-        Media::Video { .. } => match app.video.as_ref().and_then(VideoPlayback::video) {
+        Media::Video { video: file, .. } => match app.video.as_ref().and_then(VideoPlayback::video) {
             // The player says it shrinks, so a column would lay it out
             // first, at the video's own height, at the top: in a filling
             // container it gets all the room left above the progress bar,
@@ -2536,15 +2552,19 @@ fn media_viewer(app: &App) -> Option<Element<'_, Message>> {
                 )
                 .width(Length::Fill)
                 .height(Length::Fill),
-                video_progress(app, video),
+                video_progress(app, video, *file),
             ]
             .spacing(10)
             .into(),
             None => {
-                let label = match app.video.as_ref().and_then(|v| v.error.as_deref()) {
+                let mut label = match app.video.as_ref().and_then(|v| v.error.as_deref()) {
                     Some(error) => error.to_owned(),
                     None => loading_label("Loading video…"),
                 };
+                if let Some(size) = video_file_label(app, *file) {
+                    label.push('\n');
+                    label.push_str(&size);
+                }
                 center(text(label).size(14).style(|_: &Theme| text::Style { color: Some(Color::WHITE) })).into()
             }
         },
@@ -2569,12 +2589,12 @@ fn side_viewer<'a>(app: &App, viewer: Element<'a, Message>) -> Element<'a, Messa
         .into()
 }
 
-/// Under a video in the viewer: time played, progress, length.
-fn video_progress<'a>(app: &App, video: &iced_video_player::Video) -> Element<'a, Message> {
+/// Under a video in the viewer: time played, progress, length and file size.
+fn video_progress<'a>(app: &App, video: &iced_video_player::Video, file: FileRef) -> Element<'a, Message> {
     let total = video.duration().as_secs_f64();
     let pos = video.position().as_secs_f64().min(total);
-    let time = |secs: f64| {
-        text(fmt_secs(secs)).size(12).font(Font::MONOSPACE).style(|_: &Theme| text::Style {
+    let detail = |label: String| {
+        text(label).size(12).font(Font::MONOSPACE).wrapping(Wrapping::None).style(|_: &Theme| text::Style {
             color: Some(Color::from_rgb8(0xc8, 0xc8, 0xd0)),
         })
     };
@@ -2584,7 +2604,11 @@ fn video_progress<'a>(app: &App, video: &iced_video_player::Video) -> Element<'a
         _ => pos,
     };
     let progress = if total > 0.0 { pos / total } else { 0.0 };
-    row![time(pos), scrubber(app, None, progress, 4.0), time(total)]
+    let mut controls = row![detail(fmt_secs(pos)), scrubber(app, None, progress, 4.0), detail(fmt_secs(total))];
+    if let Some(size) = video_file_label(app, file) {
+        controls = controls.push(detail(size));
+    }
+    controls
         .spacing(10)
         .padding([0, 4])
         .align_y(Alignment::Center)
