@@ -2025,7 +2025,7 @@ impl App {
             return Task::none();
         }
         // The cursor's line at the bottom of the box, or as low as it gets.
-        let line = view::compose_lines(before, width);
+        let line = view::compose_cursor_line(text, before.len(), width) + 1;
         let top = line.saturating_sub(shown).min(total - shown);
         iced::widget::operation::snap_to(COMPOSE_ID, RelativeOffset { x: 0.0, y: top as f32 / (total - shown) as f32 })
     }

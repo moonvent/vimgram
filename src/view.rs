@@ -152,11 +152,22 @@ pub fn compose_text_width(size: Size, emoji: bool, side: bool) -> f32 {
     pane_width(size, side) - 2.0 * MSG_PAD_X - panel
 }
 
-/// Lines `text` takes wrapped at `width`. An estimate from an average
-/// letter width: a wrong guess only scrolls the compose box a little.
+/// Screen lines `text` takes in the compose box `width` wide, laid out in
+/// the current font: an estimate from an average letter width was too low
+/// for wide fonts like OpenDyslexic and hid the wrapped line.
 pub fn compose_lines(text: &str, width: f32) -> usize {
-    let per_line = (width / (TEXT * 0.55)).max(10.0) as usize;
-    text.split('\n').map(|l| display_width(l).max(1).div_ceil(per_line)).sum()
+    // cosmic-text lays out no line after a final Enter.
+    let runs = compose_paragraph(text, width).buffer().layout_runs().count();
+    (runs + usize::from(text.ends_with('\n'))).max(1)
+}
+
+/// The screen line (from 0) of the compose box the cursor at byte `at` is on.
+pub fn compose_cursor_line(text: &str, at: usize, width: f32) -> usize {
+    let paragraph = compose_paragraph(text, width);
+    let runs: Vec<_> = paragraph.buffer().layout_runs().collect();
+    // Only the empty line after a final Enter has no layout run.
+    let after_enter = runs.len().saturating_sub(usize::from(!text.ends_with('\n')));
+    caret_run(&runs, text, at).map_or(after_enter, |(line, _, _)| line)
 }
 
 fn compose_height(input: &Input, width: f32, banner: bool) -> f32 {
@@ -3703,12 +3714,18 @@ mod tests {
 
     #[test]
     fn compose_counts_wrapped_lines() {
-        let width = 10.0 * TEXT * 0.55 * 4.0; // 40 letters a line
+        let width = 300.0;
         assert_eq!(compose_lines("", width), 1);
         assert_eq!(compose_lines("short\nlines", width), 2);
+        assert_eq!(compose_lines("ends\n", width), 2, "the empty line after Enter");
+        assert_eq!(compose_cursor_line("ends\n", 5, width), 1);
         // A long line wraps; this is what hid the end of a long message.
-        assert_eq!(compose_lines(&"word ".repeat(30), width), 4);
-        assert_eq!(compose_lines(&format!("{}\nend", "x".repeat(81)), width), 4);
+        let long = "word ".repeat(60);
+        let lines = compose_lines(&long, width);
+        assert!(lines > 2, "{lines}");
+        assert_eq!(compose_lines(&format!("{long}\nend"), width), lines + 1);
+        assert_eq!(compose_cursor_line(&long, 0, width), 0);
+        assert_eq!(compose_cursor_line(&long, long.len() - 1, width), lines - 1);
     }
 
     fn msg_at(id: i64, date: i32) -> Msg {
