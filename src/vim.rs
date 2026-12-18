@@ -149,6 +149,10 @@ pub enum Action {
     ToggleUnread,
     SeekBack,
     SeekForward,
+    /// Play what the message's times point to from the next one (`t`), or
+    /// from the n-th (`3t`); `T`: from the one before.
+    NextTimecode(Option<usize>),
+    PrevTimecode,
     Reply,
     React,
     Edit,
@@ -285,6 +289,8 @@ impl Pending {
             (None, NKey::Char('m')) => Some(Action::Mute),
             (None, NKey::Char('U')) => Some(Action::Leave),
             (None, NKey::Char('u')) => Some(Action::ToggleUnread),
+            (None, NKey::Char('t')) => Some(Action::NextTimecode(explicit)),
+            (None, NKey::Char('T')) => Some(Action::PrevTimecode),
             (None, NKey::Char('H')) => Some(Action::SeekBack),
             (None, NKey::Char('L')) => Some(Action::SeekForward),
             (None, NKey::Char('r')) => Some(Action::Reply),

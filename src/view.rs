@@ -13,7 +13,7 @@ use iced::mouse::Interaction;
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Rectangle, Size, Task, Theme, Vector, font};
 use iced_video_player::VideoPlayer;
 
-use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, SPOILER_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
+use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, SPOILER_LINK, TIMECODE_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
 use crate::config;
 use crate::emoji::{self, Picker};
 use crate::feed::Feed;
@@ -668,10 +668,15 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
     });
     let selection = reading.and_then(|(_, input)| app.text_pending.selection(input)).map(|(start, end, _)| (start, end));
     let words = if app.bionic { bionic_words(&m.text) } else { Vec::new() };
+    // Times that play what the message replies to, like links; the one
+    // last played from (`t`/`T`) marked.
+    let stamps = app.message_timecodes(m);
+    let current_stamp = app.timecode.filter(|&(id, _)| id == m.id).map(|(_, i)| i);
     // Every place a link or a style starts or ends cuts the text into parts
     // shown alike.
     let mut cuts = vec![0, m.text.len()];
     cuts.extend(m.links.iter().flat_map(|l| [l.start, l.end]));
+    cuts.extend(stamps.iter().flat_map(|c| [c.start, c.end]));
     cuts.extend(m.styles.iter().flat_map(|s| [s.start, s.end]));
     cuts.extend(words.iter().flat_map(|&(start, head, end)| [start, head, end]));
     cuts.extend(cursor.into_iter().chain(selection).flat_map(|(start, end)| [start, end]));
@@ -683,6 +688,10 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
         let (start, end) = (part[0], part[1]);
         let shown = &m.text[start..end];
         let link = m.links.iter().find(|l| l.start <= start && end <= l.end);
+        let stamp = link
+            .is_none()
+            .then(|| stamps.iter().position(|c| c.start <= start && end <= c.end))
+            .flatten();
         let has = |style| m.styles.iter().any(|s| s.style == style && s.start <= start && end <= s.end);
         if hidden && has(Style::Spoiler) {
             // Emoji keep their colors whatever the text color: blocks instead.
@@ -705,7 +714,7 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
             .get(words.partition_point(|&(_, _, e)| e <= start))
             .filter(|&&(s, _, _)| s <= start && !has(Style::Code));
         let head = word.is_some_and(|&(_, h, _)| start < h);
-        let tail = (word.is_some() && !head && link.is_none() && !m.deleted).then(|| palette.text.scale_alpha(BIONIC_TAIL_ALPHA));
+        let tail = (word.is_some() && !head && link.is_none() && stamp.is_none() && !m.deleted).then(|| palette.text.scale_alpha(BIONIC_TAIL_ALPHA));
         let bold = has(Style::Bold) || head;
         let font = Font {
             weight: if bold { font::Weight::Bold } else { font::Weight::Normal },
@@ -717,6 +726,8 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
             Some(palette.primary.scale_alpha(READ_CURSOR_ALPHA))
         } else if within(selection) {
             Some(palette.primary.scale_alpha(SELECTION_ALPHA))
+        } else if stamp.is_some() && stamp == current_stamp {
+            Some(palette.primary.scale_alpha(SELECTION_ALPHA))
         } else {
             has(Style::Code).then(|| palette.text.scale_alpha(0.12))
         };
@@ -726,12 +737,14 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
                 None => piece.font(font),
             };
             piece = piece
-                .underline(link.is_some() || has(Style::Underline))
+                .underline(link.is_some() || stamp.is_some() || has(Style::Underline))
                 .strikethrough(has(Style::Strike))
                 .background_maybe(code)
                 .color_maybe(tail);
             if let Some(link) = link {
                 piece = piece.link(link.url.clone()).color(palette.primary);
+            } else if let Some(i) = stamp {
+                piece = piece.link(format!("{TIMECODE_LINK}{}:{i}", m.id)).color(palette.primary);
             }
             spans.push(piece);
         }
@@ -2346,6 +2359,9 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
     }
     if !m.links.is_empty() {
         keys.push(("gx", "link"));
+    }
+    if !app.message_timecodes(m).is_empty() {
+        keys.push(("t/T", "play from time"));
     }
     if m.forward.is_some() {
         keys.push(("gf", "original"));

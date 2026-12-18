@@ -1747,6 +1747,64 @@ pub fn fmt_count(n: impl std::fmt::Display) -> String {
     out
 }
 
+/// A time in a message's text that Telegram makes a link to that moment
+/// of the voice, music or video it replies to (or carries): byte range
+/// in the text and the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timecode {
+    pub start: usize,
+    pub end: usize,
+    pub secs: u32,
+}
+
+/// The times in `text` like Telegram finds them: `m:ss` or `h:mm:ss`,
+/// standing alone (not inside a word, a longer number or a date).
+pub fn timecodes(text: &str) -> Vec<Timecode> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b':') {
+            end += 1;
+        }
+        let run = end;
+        while end > i && bytes[end - 1] == b':' {
+            end -= 1;
+        }
+        let glued = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | ',' | '/' | '_' | ':'));
+        let before = text[..i].chars().next_back();
+        // "1:23.5", "12:30-13:00": a dot or a dash right after is fine
+        // when no digit follows it.
+        let mut after = text[end..].chars();
+        let next = after.next();
+        let glued_after = next.is_some_and(char::is_alphanumeric)
+            || (matches!(next, Some('.' | ',' | '/' | '_')) && after.next().is_some_and(|c| c.is_ascii_digit()));
+        if !glued(before) && !glued_after
+            && let Some(secs) = parse_timecode(&text[i..end])
+        {
+            found.push(Timecode { start: i, end, secs });
+        }
+        i = run;
+    }
+    found
+}
+
+fn parse_timecode(s: &str) -> Option<u32> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let num = |p: &str, max_len: usize| (!p.is_empty() && p.len() <= max_len).then(|| p.parse::<u32>().ok()).flatten();
+    let two = |p: &str| num(p, 2).filter(|&n| p.len() == 2 && n < 60);
+    match parts.as_slice() {
+        [m, s] => Some(num(m, 2)? * 60 + two(s)?),
+        [h, m, s] => Some(num(h, 2)? * 3600 + two(m)? * 60 + two(s)?),
+        _ => None,
+    }
+}
+
 pub fn fmt_duration(secs: i32) -> String {
     let secs = secs.max(0);
     if secs >= 3600 {
@@ -2686,6 +2744,21 @@ fn yes() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_timecodes_like_telegram() {
+        let secs = |t: &str| timecodes(t).iter().map(|c| c.secs).collect::<Vec<_>>();
+        assert_eq!(secs("тут 1:23 и 0:05, потом 1:02:03."), vec![83, 5, 3723]);
+        assert_eq!(secs("в 10:30 встречаемся"), vec![630]);
+        let t = "see 12:07!";
+        let c = timecodes(t)[0];
+        assert_eq!(&t[c.start..c.end], "12:07");
+        // Not times: seconds past 59, one digit of seconds, glued to words,
+        // dates, longer runs, ratios.
+        assert!(secs("1:75 1:5 a1:23 1:23b 12.03.2024 1:2:3:4 1:23:45:67 3/1:20 1:20.5").is_empty());
+        assert_eq!(secs("12:30-13:00"), vec![750, 780]);
+        assert_eq!(secs("до 5:00."), vec![300]);
+    }
 
     #[test]
     fn sizes_for_people() {

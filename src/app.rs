@@ -71,12 +71,14 @@ const CHANNEL_CLEAN_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const COMPOSE_ID: &str = "compose";
 /// Link of a spoiler in a message's text: this prefix and the message id.
 pub const SPOILER_LINK: &str = "spoiler:";
+/// Link of a time in a message: `timecode:<message id>:<which time>`.
+pub const TIMECODE_LINK: &str = "timecode:";
 /// `OpenChat::tag` of the list of pinned messages (`gP`), not a hashtag.
 pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
@@ -334,6 +336,15 @@ pub struct CmdCompletion {
     pub selected: Option<usize>,
 }
 
+/// Which time of a message `t`/`T` play from.
+#[derive(Debug, Clone, Copy)]
+enum TimecodeStep {
+    Next,
+    Prev,
+    /// 1-based, as typed before `t`.
+    Nth(usize),
+}
+
 /// What Enter in Insert mode does with the composed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compose {
@@ -379,6 +390,8 @@ pub struct VideoPlayback {
     pub error: Option<String>,
     /// A speed change failed (e.g. mid-seek) and is retried on the next tick.
     speed_pending: bool,
+    /// Where to go once it plays (a time in a message).
+    start: Option<Duration>,
 }
 
 impl VideoPlayback {
@@ -1015,6 +1028,9 @@ pub struct App {
     cfg: Config,
     /// `:restart`: start again once closed.
     restart: bool,
+    /// The time in a message last played from with `t`/`T`: message and
+    /// which of its times.
+    pub timecode: Option<(i64, usize)>,
     pub auth: Auth,
     pub mode: Mode,
     pub focus: Focus,
@@ -1256,6 +1272,7 @@ impl App {
         let last_online = archive.as_ref().and_then(|a| a.last_online().ok()).unwrap_or_default();
         let mut app = App {
             restart: false,
+            timecode: None,
             cfg,
             auth: Auth::Starting,
             mode: Mode::Normal,
@@ -2274,7 +2291,15 @@ impl App {
             Message::VideoReady { file_id, result } => {
                 if let Some(playback) = self.video.as_mut().filter(|p| p.file_id == file_id) {
                     match result {
-                        Ok(shared) => playback.movie = shared.take(),
+                        Ok(shared) => {
+                            playback.movie = shared.take();
+                            if let Some(at) = playback.start
+                                && let Some(movie) = playback.movie.as_mut()
+                                && movie.seek(at).is_ok()
+                            {
+                                playback.start = None;
+                            }
+                        }
                         Err(e) => {
                             let e = format!("Cannot play video: {e}");
                             // What the media server answered, if it did not send the file.
@@ -4528,6 +4553,7 @@ impl App {
                     movie: None,
                     error: None,
                     speed_pending: false,
+                    start: None,
                 });
                 let (speed, volume) = (self.speeds.get(kind), self.sound());
                 Task::perform(
@@ -4564,6 +4590,13 @@ impl App {
             if let Some(movie) = playback.movie_mut() {
                 playback.speed_pending = movie.set_speed(speed).is_err();
             }
+        }
+        if let Some(playback) = self.video.as_mut()
+            && let Some(at) = playback.start
+            && let Some(movie) = playback.movie.as_mut()
+            && movie.seek(at).is_ok()
+        {
+            playback.start = None;
         }
         // A round video counts as watched once it played to the end.
         if let Some(playback) = self.video.as_mut()
@@ -4779,6 +4812,145 @@ impl App {
         let space = if before.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
         self.input.insert(&format!("{space}{stamp} "));
         self.mode = Mode::Insert;
+    }
+
+    /// What the times in a message play: its own voice, music or video,
+    /// else that of the message it replies to, when it is loaded.
+    pub fn timecode_media<'a>(&'a self, m: &'a Msg) -> Option<(Viewer, &'a Media)> {
+        let open = self.open.as_ref()?;
+        let playable = |media: &Media| matches!(media, Media::Voice { .. } | Media::Audio { .. } | Media::Video { .. });
+        let first = |msg: &Msg| msg.media.iter().position(playable);
+        if let Some(item) = first(m) {
+            return Some((Viewer { msg_id: m.id, item }, &m.media[item]));
+        }
+        let target = m.reply_to?;
+        let replied = &open.msgs[open.position(target)?];
+        // The album part replied to, else its first one that plays.
+        let item = Some(replied)
+            .filter(|r| r.members.len() == r.media.len())
+            .and_then(|r| r.members.iter().position(|&id| id == target))
+            .filter(|&i| playable(&replied.media[i]))
+            .or_else(|| first(replied))?;
+        Some((Viewer { msg_id: replied.id, item }, &replied.media[item]))
+    }
+
+    /// The times in a message that point into what it plays (none past its
+    /// end), like those Telegram makes links.
+    pub fn message_timecodes(&self, m: &Msg) -> Vec<tg::Timecode> {
+        let mut codes = tg::timecodes(&m.text);
+        if codes.is_empty() {
+            return codes;
+        }
+        let Some((_, media)) = self.timecode_media(m) else {
+            return Vec::new();
+        };
+        let length = match media {
+            Media::Voice { duration, .. } | Media::Audio { duration, .. } | Media::Video { duration, .. } => *duration,
+            _ => 0,
+        };
+        if length > 0 {
+            codes.retain(|c| c.secs <= length as u32);
+        }
+        codes
+    }
+
+    /// `t`, `T`, `3t`: play from a time in the message under the cursor.
+    fn step_timecode(&mut self, step: TimecodeStep) -> Task<Message> {
+        let Some(m) = self.focused_message() else {
+            self.error("Select a message first (l)");
+            return Task::none();
+        };
+        let (id, count) = (m.id, self.message_timecodes(m).len());
+        if count == 0 {
+            let error = if !tg::timecodes(&m.text).is_empty() && m.reply_to.is_some() {
+                "Its times point to a message that isn't loaded or doesn't play"
+            } else {
+                "No times like 1:23 in this message"
+            };
+            self.error(error);
+            return Task::none();
+        }
+        let current = self.timecode.filter(|&(at, _)| at == id).map(|(_, i)| i);
+        let i = match step {
+            TimecodeStep::Nth(n) if n == 0 || n > count => {
+                self.error(format!("The message has {count} times"));
+                return Task::none();
+            }
+            TimecodeStep::Nth(n) => n - 1,
+            TimecodeStep::Next => current.map_or(0, |i| (i + 1) % count),
+            TimecodeStep::Prev => current.map_or(count - 1, |i| (i + count - 1) % count),
+        };
+        self.play_timecode(id, i)
+    }
+
+    /// Play from the `i`-th time in the message `msg_id` of the open chat.
+    fn play_timecode(&mut self, msg_id: i64, i: usize) -> Task<Message> {
+        let Some(m) = self.open.as_ref().and_then(|o| o.position(msg_id).map(|p| &o.msgs[p])) else {
+            return Task::none();
+        };
+        let codes = self.message_timecodes(m);
+        let (Some(code), Some((at, _))) = (codes.get(i), self.timecode_media(m)) else {
+            return Task::none();
+        };
+        let (id, count, time) = (m.id, codes.len(), Duration::from_secs(u64::from(code.secs)));
+        self.timecode = Some((id, i));
+        let stamp = tg::fmt_duration(code.secs as i32);
+        self.info(if count > 1 { format!("From {stamp} ({}/{count}, t/T next/previous)", i + 1) } else { format!("From {stamp}") });
+        self.play_at(at, time)
+    }
+
+    /// Play a voice, music or video item of the open chat from `time`.
+    fn play_at(&mut self, at: Viewer, time: Duration) -> Task<Message> {
+        let Some(open) = self.open.as_ref() else {
+            return Task::none();
+        };
+        let Some(media) = open.media(at) else {
+            return Task::none();
+        };
+        if let Some(file) = media.audible() {
+            let kind = audio_kind(media);
+            if let Some(voice) = self.voice.as_mut().filter(|v| v.file_id == file) {
+                match voice.audio.as_mut() {
+                    Some(audio) => {
+                        audio.seek(time);
+                        if audio.paused() {
+                            audio.toggle_pause();
+                        }
+                    }
+                    None => voice.start = time,
+                }
+                return Task::none();
+            }
+            let chat_id = open.id;
+            let sender = open.position(at.msg_id).map_or(Sender::Chat(chat_id), |i| open.msgs[i].sender);
+            // From the very start, not from where it was left.
+            self.resume.remove(&file);
+            let task = self.play_audio(chat_id, at.msg_id, sender, file, kind);
+            if let Some(voice) = self.voice.as_mut() {
+                voice.start = time;
+            }
+            return task;
+        }
+        if self.viewer == Some(at)
+            && let Some(playback) = self.video.as_mut()
+        {
+            match playback.movie.as_mut() {
+                Some(movie) => {
+                    playback.speed_pending |= movie.video.eos();
+                    if movie.seek(time).is_err() {
+                        playback.start = Some(time);
+                    }
+                    movie.video.set_paused(false);
+                }
+                None => playback.start = Some(time),
+            }
+            return Task::none();
+        }
+        let task = self.open_viewer(at);
+        if let Some(playback) = self.video.as_mut() {
+            playback.start = Some(time);
+        }
+        task
     }
 
     /// The kind of media whose speed `[`/`]` change: what plays now, else
@@ -6583,6 +6755,8 @@ impl App {
                 self.seek(-SEEK);
                 Task::none()
             }
+            Action::NextTimecode(nth) => self.step_timecode(nth.map_or(TimecodeStep::Next, TimecodeStep::Nth)),
+            Action::PrevTimecode => self.step_timecode(TimecodeStep::Prev),
             Action::SeekForward => {
                 self.seek(SEEK);
                 Task::none()
@@ -6728,6 +6902,11 @@ impl App {
     /// t.me links open here (at the post, `Ctrl-o` comes back); web and
     /// e-mail links in the system's browser or mail client.
     fn open_link(&mut self, url: String) -> Task<Message> {
+        if let Some((id, i)) = url.strip_prefix(TIMECODE_LINK).and_then(|r| r.split_once(':'))
+            && let (Ok(id), Ok(i)) = (id.parse(), i.parse())
+        {
+            return self.play_timecode(id, i);
+        }
         if let Some(id) = url.strip_prefix(SPOILER_LINK).and_then(|id| id.parse().ok()) {
             self.reveal(id);
             return Task::none();
