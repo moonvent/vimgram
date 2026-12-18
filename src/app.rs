@@ -76,7 +76,7 @@ pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  m mute  U leave/join  gc comments  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
@@ -4729,6 +4729,58 @@ impl App {
         }
     }
 
+    /// What plays now, for a timecode: chat, message (the album part) and
+    /// where it is.
+    pub fn playing_at(&self) -> Option<(i64, i64, Duration)> {
+        if let Some(movie) = self.video.as_ref().and_then(|p| p.movie.as_ref())
+            && let (Some(open), Some(viewer)) = (&self.open, self.viewer)
+        {
+            let msg_id = open
+                .position(viewer.msg_id)
+                .map(|i| &open.msgs[i])
+                .filter(|m| m.members.len() == m.media.len())
+                .and_then(|m| m.members.get(viewer.item).copied())
+                .unwrap_or(viewer.msg_id);
+            return Some((open.id, msg_id, movie.video.position()));
+        }
+        let voice = self.voice.as_ref()?;
+        Some((voice.chat_id, voice.msg_id, voice.audio.as_ref()?.position()))
+    }
+
+    /// `Alt-t`: the time of what plays, put in the message being written
+    /// as a reply to it, which Telegram turns into a link to that moment.
+    fn insert_timecode(&mut self) {
+        let Some((chat_id, msg_id, at)) = self.playing_at() else {
+            self.error("Nothing is playing");
+            return;
+        };
+        if self.open.is_none() {
+            self.error("Open a chat first");
+            return;
+        }
+        if !self.may_post() {
+            return;
+        }
+        let stamp = tg::fmt_duration(i32::try_from(at.as_secs()).unwrap_or(i32::MAX));
+        let here = self.open.as_ref().is_some_and(|o| o.id == chat_id && o.position(msg_id).is_some());
+        match self.compose {
+            Compose::New if here => {
+                self.compose = Compose::Reply(msg_id);
+                self.scroll_messages();
+            }
+            Compose::Reply(id) if here && id == msg_id => {}
+            _ if !here => self.info(format!("{stamp}: it plays in another chat, so the time is no link here")),
+            _ => self.info(format!("{stamp}: a link only in a reply to what plays")),
+        }
+        if self.mode != Mode::Insert {
+            self.input.checkpoint();
+        }
+        let before = self.input.as_str()[..self.input.cursor()].chars().next_back();
+        let space = if before.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+        self.input.insert(&format!("{space}{stamp} "));
+        self.mode = Mode::Insert;
+    }
+
     /// The kind of media whose speed `[`/`]` change: what plays now, else
     /// voice messages.
     fn speed_kind(&self) -> SpeedKind {
@@ -4812,6 +4864,20 @@ impl App {
             match normalize(key, physical, mods) {
                 Some(NKey::Alt('e') | NKey::Ctrl('.')) => return self.act(Action::Emoji),
                 Some(NKey::Alt('i')) => return self.act(Action::Profile),
+                // What plays, while writing about it: pause, nudge, quote the time.
+                Some(NKey::Alt('p')) => return self.toggle_pause(),
+                Some(NKey::Alt('h')) => {
+                    self.seek(-SEEK);
+                    return Task::none();
+                }
+                Some(NKey::Alt('l')) => {
+                    self.seek(SEEK);
+                    return Task::none();
+                }
+                Some(NKey::Alt('t')) => {
+                    self.insert_timecode();
+                    return Task::none();
+                }
                 _ => {}
             }
         }

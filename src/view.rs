@@ -3527,6 +3527,14 @@ fn status_line(app: &App) -> Element<'_, Message> {
                     .into()
             }
             (None, Some(hint)) => keys_text(app, &hint).size(13).into(),
+            // Writing while something plays: its time can go in the message.
+            (None, None) if mode == Mode::Insert && let Some((_, _, at)) = app.playing_at() => {
+                let stamp = format!("insert {}", tg::fmt_duration(i32::try_from(at.as_secs()).unwrap_or(i32::MAX)));
+                keys_text(app, &[("Alt-t", &stamp), ("Alt-p", "pause"), ("Alt-h/l", "±1s")])
+                    .size(13)
+                    .wrapping(Wrapping::None)
+                    .into()
+            }
             (None, None) if mode == Mode::Read => keys_text(
                 app,
                 &[("h/j/k/l w/b/e 0/$", "move"), ("v/V", "select"), ("yiw", "word"), ("yw ye y$ yy", "copy"), ("Esc", "back")],

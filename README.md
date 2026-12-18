@@ -134,6 +134,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `:q` | quit |
 | `:date 01.05.2024` (`01.05`, `2024-05-01`, `yesterday`) | jump to a day |
 | `:silent`, `Alt-Enter` in insert mode | send the composed message without sound (marked `silent` once sent) |
+| `Alt-t` | while a voice message, video or round video plays: put its current time (`1:23`) in the message being written, as a reply to it, so Telegram makes the time a link to that moment. `Alt-p` pauses or resumes it and `Alt-h`/`Alt-l` move it a second back or forward, to pick the moment without leaving the text (the bar shows the time `Alt-t` would put) |
 | `:later 21:00` (`+30m`, `+2h`, `01.11 09:00`) | schedule the composed message |
 | `:poll Question \| A \| B \| C` | send a poll (2 options or more, as many as Telegram allows, usually 10); `-m` allows several answers, `-p` makes it public: `:poll -m -p Lunch? \| Pizza \| Sushi` |
 | `:quiz Question \| *Right \| Wrong \| ? Why` | send a quiz: `*` marks the right option, an optional last part `? …` is the explanation |
