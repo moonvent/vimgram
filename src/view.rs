@@ -3481,7 +3481,6 @@ fn status_line(app: &App) -> Element<'_, Message> {
             let mut keys = vec![
                 ("Space", "pause"),
                 ("h/l", "±1s"),
-                ("H/L", "±30s"),
                 ("[ ]", "speed"),
                 ("=", "1x"),
                 ("↑/↓", "volume"),

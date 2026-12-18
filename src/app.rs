@@ -40,8 +40,7 @@ const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 const GLOBAL_DELAY: Duration = Duration::from_millis(350);
 /// Shorter filters only match your chats.
 const GLOBAL_MIN_CHARS: usize = 2;
-const SEEK_SHORT: f64 = 1.0;
-const SEEK_LONG: f64 = 30.0;
+const SEEK: f64 = 1.0;
 /// A voice message or music left for something else goes on from this
 /// much earlier, to pick up the thread.
 const RESUME_BACK: Duration = Duration::from_secs(5);
@@ -4596,14 +4595,27 @@ impl App {
                 }
             }
         }
-        Task::batch(finished.into_iter().map(|(chat_id, msg_id, music)| {
-            Task::batch([self.mark_listened(chat_id, msg_id), Self::fetch_next(chat_id, msg_id, music)])
-        }))
+        let tasks: Vec<_> = finished
+            .into_iter()
+            .map(|(chat_id, msg_id, music)| {
+                Task::batch([self.mark_listened(chat_id, msg_id), self.fetch_next(chat_id, msg_id, music)])
+            })
+            .collect();
+        Task::batch(tasks)
     }
 
-    /// The message right after one that finished playing.
-    fn fetch_next(chat_id: i64, after: i64, music: bool) -> Task<Message> {
-        Task::perform(tg::history(chat_id, after, -1, 2), move |result| Message::NextMedia {
+    /// The message right after one that finished playing: from the open
+    /// chat when it is loaded there, else from Telegram. TDLib may answer
+    /// with fewer messages than asked (often only `after` itself for a
+    /// limit of 2), so it is asked for a few.
+    fn fetch_next(&self, chat_id: i64, after: i64, music: bool) -> Task<Message> {
+        if let Some(open) = self.open.as_ref().filter(|o| o.id == chat_id)
+            && let Some(i) = open.position(after)
+            && let Some(next) = open.msgs.get(i + 1)
+        {
+            return Task::done(Message::NextMedia { chat_id, after, music, next: Some(next.clone()) });
+        }
+        Task::perform(tg::history(chat_id, after, -5, 6), move |result| Message::NextMedia {
             chat_id,
             after,
             music,
@@ -5341,20 +5353,12 @@ impl App {
         let next = match key {
             NKey::Char('j' | 'n') => open.viewable_near(viewer, 1),
             NKey::Char('k' | 'p') => open.viewable_near(viewer, -1),
-            NKey::Char('h') | NKey::Left => {
-                self.seek(-SEEK_SHORT);
+            NKey::Char('h' | 'H') | NKey::Left => {
+                self.seek(-SEEK);
                 None
             }
-            NKey::Char('l') | NKey::Right => {
-                self.seek(SEEK_SHORT);
-                None
-            }
-            NKey::Char('H') => {
-                self.seek(-SEEK_LONG);
-                None
-            }
-            NKey::Char('L') => {
-                self.seek(SEEK_LONG);
+            NKey::Char('l' | 'L') | NKey::Right => {
+                self.seek(SEEK);
                 None
             }
             NKey::Space => return self.toggle_pause(),
@@ -6510,11 +6514,11 @@ impl App {
                 Task::none()
             }
             Action::SeekBack => {
-                self.seek(-SEEK_SHORT);
+                self.seek(-SEEK);
                 Task::none()
             }
             Action::SeekForward => {
-                self.seek(SEEK_SHORT);
+                self.seek(SEEK);
                 Task::none()
             }
             Action::Reply if !self.may_post() => Task::none(),

@@ -182,7 +182,7 @@ next (voice messages also from another chat; round videos while their chat is op
 plays on the same way, track after track, but only into more music. A voice message or track left
 for another one (or for a video, or stopped with ✕) goes on where it was, 5 seconds earlier.
 
-Photo/video viewer: `j`/`k` next/previous, `h`/`l` seek ±1s, `H`/`L` ±30s, `Space` pause,
+Photo/video viewer: `j`/`k` next/previous, `h`/`l` (or `H`/`L`, `←`/`→`) seek ±1s, `Space` pause,
 `[` `]` `=` speed, `↑`/`↓` (or `{` `}`) volume, `m` sound off / on, `Esc` close. Under a video: time played, progress and length.
 `s` switches between full screen and beside the chat (`viewer = "side"` starts there). Beside the
 chat `Tab` (or `Ctrl-h`) gives the keys back to the messages while it plays on, `Tab` or `l` there
