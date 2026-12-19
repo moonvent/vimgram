@@ -190,6 +190,8 @@ pub enum Action {
     Profile,
     /// Back to the voice message playing in another chat (`gv`).
     JumpPlaying,
+    /// Call the other person in the open private chat.
+    Call,
     /// The first unread message of the topmost unread private chat (`gu`)
     /// or channel (`gk`), in its folder.
     FirstUnread { channel: bool },
@@ -244,6 +246,7 @@ impl Pending {
                 action: if key == 'o' { crate::document::Action::Open } else { crate::document::Action::Reveal },
             }),
             (Some('g'), NKey::Char('v')) => Some(Action::JumpPlaying),
+            (Some('g'), NKey::Char('C')) => Some(Action::Call),
             (Some('g'), NKey::Char('u')) => Some(Action::FirstUnread { channel: false }),
             (Some('g'), NKey::Char('k')) => Some(Action::FirstUnread { channel: true }),
             (Some('y'), NKey::Char('y')) => Some(Action::Yank),
@@ -1174,6 +1177,7 @@ mod tests {
             Action::Document { index: 1, action: crate::document::Action::Reveal },
         ]);
         assert_eq!(feed("gv"), vec![Action::JumpPlaying]);
+        assert_eq!(feed("gC"), vec![Action::Call]);
         assert_eq!(feed("gugk"), vec![Action::FirstUnread { channel: false }, Action::FirstUnread { channel: true }]);
         assert_eq!(feed("rR"), vec![Action::Reply, Action::React]);
         assert_eq!(feed("gf"), vec![Action::GoToSource]);

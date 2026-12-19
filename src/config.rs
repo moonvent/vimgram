@@ -42,6 +42,12 @@ pub struct Config {
     /// Times as 9:05 PM (`"12h"`) or 21:05 (`"24h"`).
     #[serde(default)]
     pub clock: Clock,
+    /// Use a call microphone with this text in its name (any case).
+    #[serde(default)]
+    pub call_microphone: Option<String>,
+    /// Use a call speaker with this text in its name (any case).
+    #[serde(default)]
+    pub call_speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

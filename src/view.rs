@@ -14,6 +14,7 @@ use iced::{Alignment, Color, ContentFit, Element, Font, Length, Rectangle, Size,
 use iced_video_player::VideoPlayer;
 
 use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, SPOILER_LINK, TIMECODE_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
+use crate::call::{self, Phase};
 use crate::config;
 use crate::emoji::{self, Picker};
 use crate::feed::Feed;
@@ -92,7 +93,7 @@ const SIDEBAR_TABS_H: f32 = 36.0;
 
 /// Grid rows that fit beside the messages and compose box.
 pub fn emoji_rows(app: &App) -> usize {
-    let height = chat_body_height(app.size, app.shows_pinned_bar(), app.playing_elsewhere().is_some());
+    let height = chat_body_height(app.size, app.shows_pinned_bar(), app.media_bars());
     let height = height - if app.emoji.as_ref().is_some_and(|picker| picker.react.is_none()) {
         SIDEBAR_TABS_H + 1.0
     } else {
@@ -175,10 +176,9 @@ fn compose_height(input: &Input, width: f32, banner: bool) -> f32 {
     20.0 + lines as f32 * COMPOSE_LINE_H + if banner { BANNER_H } else { 0.0 }
 }
 
-fn chat_body_height(size: Size, pinned: bool, player: bool) -> f32 {
+fn chat_body_height(size: Size, pinned: bool, media_bars: usize) -> f32 {
     let pinned = if pinned { PINNED_H + 1.0 } else { 0.0 };
-    let player = if player { PLAYER_H + 1.0 } else { 0.0 };
-    size.height - STATUS_H - HEADER_H - 1.0 - pinned - player
+    size.height - STATUS_H - HEADER_H - 1.0 - pinned - media_bars as f32 * (PLAYER_H + 1.0)
 }
 
 /// Width and height available to the message list.
@@ -188,7 +188,7 @@ pub fn messages_viewport(
     banner: bool,
     pinned: bool,
     emoji: bool,
-    player: bool,
+    media_bars: usize,
     side: bool,
     stickers: bool,
 ) -> (f32, f32) {
@@ -196,7 +196,7 @@ pub fn messages_viewport(
     let width = pane_width(size, side) - 2.0 * MSG_PAD_X - MSG_AVATAR - MSG_AVATAR_GAP - panel;
     let compose = compose_height(compose, compose_text_width(size, emoji, side), banner);
     let stickers = if stickers { STICKER_SUGGESTIONS_H + 1.0 } else { 0.0 };
-    let height = chat_body_height(size, pinned, player) - 1.0 - compose - stickers - LIST_BOTTOM;
+    let height = chat_body_height(size, pinned, media_bars) - 1.0 - compose - stickers - LIST_BOTTOM;
     (width.max(100.0), height.max(COMPOSE_LINE_H))
 }
 
@@ -1292,16 +1292,92 @@ fn player_bar(app: &App) -> Option<Element<'_, Message>> {
     )
 }
 
+fn call_bar(app: &App) -> Option<Element<'_, Message>> {
+    let call = app.call.as_ref()?;
+    let name = app.call_name(call.user_id);
+    let mut state = match call.phase {
+        Phase::Ringing => "Incoming call".into(),
+        Phase::Calling => "Calling…".into(),
+        Phase::Connecting => "Connecting…".into(),
+        Phase::Active => call::fmt_duration(call.duration()),
+        Phase::Ending => "Ending…".into(),
+    };
+    if call.muted {
+        state.push_str(" · mic off");
+    }
+    let mut keys = Vec::new();
+    if call.phase == Phase::Ringing {
+        keys.push(("Alt-a", "answer"));
+    }
+    if call.can_mute() {
+        keys.push(("Alt-m", "mic"));
+    }
+    if call.phase != Phase::Ending {
+        keys.push(("Alt-x", "hang up"));
+    }
+
+    let button = |label: &'static str, color: Color, emoji: bool, message: Message| {
+        let label = text(label).size(16).color(color);
+        let label = if emoji { label.font(EMOJI) } else { label };
+        mouse_area(
+            container(label)
+                .width(28)
+                .height(28)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(color.scale_alpha(0.12).into()),
+                    border: iced::border::rounded(14),
+                    ..Default::default()
+                }),
+        )
+        .on_press(message)
+        .interaction(Interaction::Pointer)
+    };
+    let palette = app.theme.palette();
+    let mut bar = row![].spacing(10).align_y(Alignment::Center);
+    if call.phase == Phase::Ringing {
+        bar = bar.push(button("✓", palette.success, false, Message::CallAnswer));
+    }
+    let details = row![
+        text(call.emojis.join(" ")).font(EMOJI).size(12).style(muted_text),
+        with_keys(app, String::new(), muted(&app.theme), &keys).size(12),
+    ].align_y(Alignment::Center);
+    let info = column![
+        row![
+            text("📞").size(13).font(EMOJI),
+            text(name).size(13).wrapping(Wrapping::None).width(Length::Fill),
+            text(state).size(12).style(muted_text),
+        ].spacing(6),
+        details,
+    ].width(Length::Fill);
+    bar = bar.push(mouse_area(info).on_press(Message::CallOpenChat(call.user_id)).interaction(Interaction::Pointer));
+    if call.can_mute() {
+        let icon = if call.muted { "🔇" } else { "🎤" };
+        bar = bar.push(button(icon, palette.primary, true, Message::CallMic));
+    }
+    if call.phase != Phase::Ending {
+        bar = bar.push(button("✕", palette.danger, false, Message::CallHangUp));
+    }
+    Some(column![
+        container(bar)
+            .height(PLAYER_H)
+            .width(Length::Fill)
+            .padding([0.0, MSG_PAD_X])
+            .align_y(Alignment::Center)
+            .clip(true),
+        rule::horizontal(1),
+    ].into())
+}
+
 fn chat_pane(app: &App) -> Element<'_, Message> {
-    let bar = player_bar(app);
+    let bars = call_bar(app).into_iter().chain(player_bar(app));
+    let pane = column(bars);
     let Some(open) = &app.open else {
         let hint = center(
             keys_text(app, &[("j/k", "move"), ("Enter", "open chat"), ("J/K", "folders"), (":help", "keys")]).size(14),
         );
-        return match bar {
-            Some(bar) => column![bar, hint].into(),
-            None => hint.into(),
-        };
+        return pane.push(hint).into();
     };
 
     // Comments: under the channel's name and picture.
@@ -1392,10 +1468,6 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         message_list(app, open, selected)
     };
 
-    let mut pane = column![];
-    if let Some(bar) = bar {
-        pane = pane.push(bar);
-    }
     let mut pane = pane.push(header).push(rule::horizontal(1));
     if let Some((index, pinned)) = open.shown_pin().filter(|_| !open.pins_only()) {
         pane = pane.push(pinned_bar(app, pinned, open.pins.len() - index, open.pins.len())).push(rule::horizontal(1));
@@ -3692,8 +3764,8 @@ mod tests {
     fn side_viewer_takes_half_of_the_chat_pane() {
         let size = Size::new(1416.0, 800.0);
         let input = Input::default();
-        let (full, _) = messages_viewport(size, &input, false, false, false, false, false, false);
-        let (side, _) = messages_viewport(size, &input, false, false, false, false, true, false);
+        let (full, _) = messages_viewport(size, &input, false, false, false, 0, false, false);
+        let (side, _) = messages_viewport(size, &input, false, false, false, 0, true, false);
         assert_eq!(side_width(size), 500.0);
         assert_eq!(full - side, 501.0);
     }

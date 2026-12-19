@@ -7,15 +7,16 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::scrollable::RelativeOffset;
 use iced::{Size, Subscription, Task, Theme, window};
-use tdlib_rs::enums::{AuthorizationState, ChatMemberStatus, ChatType, Update, UserStatus};
+use tdlib_rs::enums::{AuthorizationState, CallState, ChatMemberStatus, ChatType, Update, UserStatus};
 use tdlib_rs::types::{ChatNotificationSettings, ChatPermissions, ChatPhotoInfo, ChatPosition};
 
 use crate::archive::{Archive, Record};
+use crate::call::{self, Phase};
 use crate::config::{self, Config};
 use crate::clipboard::{self, Clip};
 use crate::feed::{self, Stack};
 use crate::emoji::{self, Picker, React};
-use crate::{autostart, complete, document, export, fonts, icon, instance, notify, nvim, tray};
+use crate::{autostart, complete, document, export, fonts, icon, instance, notify, ntgcalls, nvim, ring, tray};
 use crate::media::{self, Kind, Loaded, Shared, Store};
 use crate::player::{self, Audio, Movie, SpeedKind, Speeds};
 use crate::tg::{
@@ -79,6 +80,7 @@ pub const PINNED_TAG: &str = "📌";
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
+                    gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
@@ -86,6 +88,18 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
 #[derive(Debug, Clone)]
 pub enum Message {
     Tg(Vec<Update>),
+    CallEvent(ntgcalls::Event),
+    CallCreated(Result<i32, String>),
+    CallAnswered(i32, Result<(), String>),
+    CallDiscarded(i32, Result<(), String>),
+    CallEngine(i32, Result<(), String>),
+    CallSignaling(i32, Result<(), String>),
+    CallMuted(i32, bool, Result<(), String>),
+    CallAnswer,
+    CallHangUp,
+    CallMic,
+    CallOpenChat(i64),
+    CallChatOpened(Result<i64, String>),
     Key(keyboard::Event),
     Resized(Size),
     History {
@@ -1028,6 +1042,12 @@ pub struct App {
     cfg: Config,
     /// `:restart`: start again once closed.
     restart: bool,
+    quitting: bool,
+    pub call: Option<call::Call>,
+    ring: Option<ring::Ring>,
+    creating_call: bool,
+    /// Pending updates of a call we already declined can still arrive.
+    rejected_calls: HashSet<i32>,
     /// The time in a message last played from with `t`/`T`: message and
     /// which of its times.
     pub timecode: Option<(i64, usize)>,
@@ -1272,6 +1292,11 @@ impl App {
         let last_online = archive.as_ref().and_then(|a| a.last_online().ok()).unwrap_or_default();
         let mut app = App {
             restart: false,
+            quitting: false,
+            call: None,
+            ring: None,
+            creating_call: false,
+            rejected_calls: HashSet::new(),
             timecode: None,
             cfg,
             auth: Auth::Starting,
@@ -1452,7 +1477,8 @@ impl App {
             || self.busy().is_some()
             || self.recorder.is_some()
             || self.voice.is_some()
-            || self.video.is_some();
+            || self.video.is_some()
+            || self.call.is_some();
         let tick = if ticking {
             iced::time::every(TICK).map(Message::Tick)
         } else {
@@ -1460,6 +1486,7 @@ impl App {
         };
         Subscription::batch([
             Subscription::run(tg::updates).map(Message::Tg),
+            Subscription::run(ntgcalls::events).map(Message::CallEvent),
             keyboard::listen().map(Message::Key),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             window::close_requests().map(Message::CloseRequested),
@@ -1861,10 +1888,14 @@ impl App {
             !read_only && view::has_banner(self),
             self.shows_pinned_bar(),
             self.right_sidebar(),
-            self.playing_elsewhere().is_some(),
+            self.media_bars(),
             self.side_viewer(),
             self.sticker_suggestions.as_ref().is_some_and(|s| !s.items.is_empty()),
         )
+    }
+
+    pub fn media_bars(&self) -> usize {
+        usize::from(self.playing_elsewhere().is_some()) + usize::from(self.call.is_some())
     }
 
     pub fn shows_pinned_bar(&self) -> bool {
@@ -1895,6 +1926,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        self.sync_ring();
         self.sync_emoji();
         let profile = self.sync_profile();
         let stickers = self.refresh_sticker_suggestions();
@@ -2180,6 +2212,40 @@ impl App {
                 let tasks: Vec<_> = updates.into_iter().map(|u| self.on_update(u)).collect();
                 self.refresh_list();
                 Task::batch(tasks)
+            }
+            Message::CallEvent(event) => self.on_call_event(event),
+            Message::CallCreated(result) => self.on_call_created(result),
+            Message::CallAnswered(id, result) => self.on_call_answered(id, result),
+            Message::CallDiscarded(id, result) => self.on_call_discarded(id, result),
+            Message::CallEngine(id, result) => self.on_call_engine(id, result),
+            Message::CallSignaling(id, result) => {
+                match (self.current_call(id), result) {
+                    (Some(_), Err(error)) => self.hang_up_call(Some(error)),
+                    _ => Task::none(),
+                }
+            }
+            Message::CallMuted(id, muted, result) => {
+                if let Some(call) = self.current_call(id) {
+                    call.mute_pending = false;
+                    match result {
+                        Ok(()) => call.muted = muted,
+                        Err(error) => self.error(error),
+                    }
+                }
+                Task::none()
+            }
+            Message::CallAnswer => self.answer_call(),
+            Message::CallHangUp => self.hang_up_call(None),
+            Message::CallMic => self.toggle_call_mic(),
+            Message::CallOpenChat(user) if !self.chats.contains_key(&user) => {
+                Task::perform(tg::private_chat(user), Message::CallChatOpened)
+            }
+            Message::CallOpenChat(id) | Message::CallChatOpened(Ok(id)) => {
+                self.handle(Message::NotificationClicked(id))
+            }
+            Message::CallChatOpened(Err(error)) => {
+                self.error(error);
+                Task::none()
             }
             Message::Key(keyboard::Event::KeyPressed {
                 key,
@@ -2767,6 +2833,12 @@ impl App {
                 Task::none()
             }
             Message::Quit => {
+                if self.quitting {
+                    return Task::none();
+                }
+                self.quitting = true;
+                let had_call = self.call.is_some();
+                let hang_up = if had_call { self.hang_up_call(None) } else { Task::none() };
                 // Commit what the archive has queued before TDLib closes.
                 if let Some(archive) = &self.archive {
                     archive.flush();
@@ -2778,7 +2850,14 @@ impl App {
                 let window = self.window.take().map_or_else(Task::none, window::close);
                 // The last second of writing, before TDLib closes.
                 let close = self.save_draft().chain(Task::perform(tg::close(), |()| Message::Exit));
-                Task::batch([window, close])
+                let close = if had_call {
+                    // Give discardCall a chance to go out before closing TDLib,
+                    // including when createCall has yet to return its id.
+                    Task::future(async { tokio::time::sleep(Duration::from_millis(250)).await }).discard().chain(close)
+                } else {
+                    close
+                };
+                Task::batch([hang_up, window, close])
             }
             Message::Exit => {
                 if self.restart
@@ -2788,6 +2867,288 @@ impl App {
                 }
                 iced::exit()
             }
+        }
+    }
+
+    pub fn call_name(&self, user: i64) -> &str {
+        self.users.get(&user).map(|user| user.name.as_str()).filter(|name| !name.is_empty())
+            .or_else(|| self.chats.get(&user).map(|chat| chat.title.as_str()))
+            .unwrap_or("Unknown caller")
+    }
+
+    fn sync_ring(&mut self) {
+        let incoming = self.call.as_ref().filter(|call| call.id.is_some()).and_then(|call| match call.phase {
+            Phase::Ringing => Some(true),
+            Phase::Calling => Some(false),
+            _ => None,
+        });
+        if self.ring.as_ref().map(|ring| ring.incoming) != incoming {
+            self.ring = None;
+            self.ring = incoming.map(ring::Ring::start);
+        }
+    }
+
+    fn start_call(&mut self) -> Task<Message> {
+        if self.call.is_some() || self.creating_call {
+            self.error("A call is already in progress");
+            return Task::none();
+        }
+        let peer = self.open.as_ref().filter(|open| open.thread.is_none())
+            .and_then(|open| self.chats.get(&open.id))
+            .and_then(|chat| if let ChatType::Private(peer) = &chat.source { Some(peer.user_id) } else { None });
+        let Some(user) = peer.filter(|id| self.users.get(id).is_some_and(|user| !user.bot && !user.deleted)) else {
+            self.error("Open a private chat with a person to call");
+            return Task::none();
+        };
+        let call = call::Call::new(None, user, true);
+        let create = call::create(user, call.canceled.clone());
+        self.call = Some(call);
+        self.creating_call = true;
+        Task::perform(create, Message::CallCreated)
+    }
+
+    fn on_call_created(&mut self, result: Result<i32, String>) -> Task<Message> {
+        self.creating_call = false;
+        let Some(call) = self.call.as_mut().filter(|call| call.outgoing && call.id.is_none()) else {
+            return Task::none();
+        };
+        match result {
+            Ok(id) => {
+                call.id = Some(id);
+                if call.phase == Phase::Ending {
+                    return Self::discard_call(id, call.local_error, call.duration(), None);
+                }
+            }
+            Err(error) => {
+                if call.phase != Phase::Ending {
+                    self.error(error);
+                }
+                self.call = None;
+            }
+        }
+        Task::none()
+    }
+
+    fn current_call(&mut self, id: i32) -> Option<&mut call::Call> {
+        self.call.as_mut().filter(|call| call.id == Some(id) && call.phase != Phase::Ending)
+    }
+
+    fn answer_call(&mut self) -> Task<Message> {
+        let Some(call) = &mut self.call else {
+            self.error("No call");
+            return Task::none();
+        };
+        let Some(id) = call.id.filter(|_| call.phase == Phase::Ringing) else {
+            self.error("No incoming call");
+            return Task::none();
+        };
+        call.phase = Phase::Connecting;
+        Task::perform(call::answer(id, call.canceled.clone()), move |result| Message::CallAnswered(id, result))
+    }
+
+    fn on_call_answered(&mut self, id: i32, result: Result<(), String>) -> Task<Message> {
+        if let Err(error) = result
+            && let Some(call) = self.current_call(id).filter(|call| !call.media_started)
+        {
+            call.phase = Phase::Ringing;
+            self.error(error);
+        }
+        Task::none()
+    }
+
+    fn discard_call(id: i32, disconnected: bool, duration: u64, media_user: Option<i64>) -> Task<Message> {
+        Task::perform(call::discard(id, disconnected, duration, media_user), move |result| Message::CallDiscarded(id, result))
+    }
+
+    fn stop_call_media(call: &mut call::Call) -> Task<Message> {
+        if let Some(id) = call.id
+            && std::mem::take(&mut call.media_started)
+        {
+            return Task::perform(call::stop_media(id, call.user_id), |result| {
+                if let Err(error) = result {
+                    eprintln!("vimgram: cannot stop call media: {error}");
+                }
+                Message::Done(Ok(()))
+            });
+        }
+        Task::none()
+    }
+
+    fn hang_up_call(&mut self, error: Option<String>) -> Task<Message> {
+        let Some(call) = &mut self.call else {
+            self.error("No call");
+            return Task::none();
+        };
+        if call.phase == Phase::Ending {
+            return Task::none();
+        }
+        call.end();
+        call.local_error = error.is_some();
+        ntgcalls::note(&format!("hang up call {:?}: {}", call.id, error.as_deref().unwrap_or("by the user")));
+        let discard = call.id.map_or_else(Task::none, |id| {
+            Self::discard_call(id, call.local_error, call.duration(), call.media_started.then_some(call.user_id))
+        });
+        if let Some(error) = error {
+            self.error(error);
+        }
+        discard
+    }
+
+    fn on_call_discarded(&mut self, id: i32, result: Result<(), String>) -> Task<Message> {
+        if let Err(error) = result
+            && self.call.as_ref().is_some_and(|call| call.id == Some(id) && call.phase == Phase::Ending)
+        {
+            let call = self.call.take();
+            self.rejected_calls.insert(id);
+            if !self.quitting && call.is_some_and(|call| !call.local_error) {
+                self.error(error);
+            }
+        }
+        Task::none()
+    }
+
+    fn toggle_call_mic(&mut self) -> Task<Message> {
+        let Some(call) = &mut self.call else {
+            self.error("No call");
+            return Task::none();
+        };
+        let Some(id) = call.id.filter(|_| call.can_mute()) else {
+            self.error("Call audio is not ready");
+            return Task::none();
+        };
+        if call.mute_pending {
+            return Task::none();
+        }
+        call.mute_pending = true;
+        let muted = !call.muted;
+        Task::perform(call::set_muted(id, call.user_id, muted), move |result| Message::CallMuted(id, muted, result))
+    }
+
+    fn on_call_update(&mut self, update: tdlib_rs::types::Call) -> Task<Message> {
+        let id = update.id;
+        let terminal = matches!(update.state, CallState::Discarded(_) | CallState::Error(_));
+        if self.rejected_calls.contains(&id) {
+            if terminal {
+                self.rejected_calls.remove(&id);
+            }
+            return Task::none();
+        }
+
+        // updateCall can arrive ahead of the createCall reply.
+        if let Some(call) = &mut self.call
+            && call.id.is_none() && call.outgoing && update.is_outgoing && call.user_id == update.user_id
+        {
+            call.id = Some(id);
+            if call.phase == Phase::Ending && !terminal && !matches!(update.state, CallState::HangingUp) {
+                return Self::discard_call(id, call.local_error, call.duration(), None);
+            }
+        }
+        if let Some(call) = self.call.as_mut().filter(|call| call.id == Some(id)) {
+            return match call.update(update.state) {
+                call::Update::None => Task::none(),
+                call::Update::Start(ready) => {
+                    let start = call::start_media(
+                        call, id, ready, self.cfg.call_microphone.clone(), self.cfg.call_speaker.clone(),
+                    );
+                    Task::perform(start, move |result| Message::CallEngine(id, result))
+                }
+                call::Update::Stop => Self::stop_call_media(call),
+                call::Update::End(text) => {
+                    ntgcalls::note(&format!("call {id} ended: {text}"));
+                    call.end();
+                    let stop = Self::stop_call_media(call);
+                    if !self.quitting && !call.local_error {
+                        self.info(text);
+                    }
+                    self.call = None;
+                    stop
+                }
+            };
+        }
+
+        if update.is_outgoing || !matches!(update.state, CallState::Pending(_)) {
+            return Task::none();
+        }
+        let user = update.user_id;
+        // A video call rings like any other and is answered with voice only.
+        if self.call.is_some() || self.quitting {
+            self.rejected_calls.insert(id);
+            if !self.quitting {
+                let name = self.call_name(user);
+                self.info(format!("Missed call from {name} (busy)"));
+            }
+            return Self::discard_call(id, false, 0, None);
+        }
+        self.call = Some(call::Call::new(Some(id), user, false));
+        if self.looking() {
+            return Task::none();
+        }
+        let name = self.call_name(user).to_owned();
+        Task::perform(notify::call("Incoming call".into(), name, None), move |clicked| {
+            if clicked { Message::CallOpenChat(user) } else { Message::Done(Ok(())) }
+        })
+    }
+
+    fn on_call_engine(&mut self, id: i32, result: Result<(), String>) -> Task<Message> {
+        let Some(call) = self.current_call(id) else { return Task::none() };
+        match result {
+            Ok(()) => {
+                let queued = call.signaling.connected();
+                if queued.is_empty() {
+                    Task::none()
+                } else {
+                    Self::deliver_call_signaling(id, call.user_id, queued)
+                }
+            }
+            Err(error) => self.hang_up_call(Some(error)),
+        }
+    }
+
+    fn deliver_call_signaling(id: i32, user: i64, packets: Vec<Vec<u8>>) -> Task<Message> {
+        Task::perform(call::receive_signaling(id, user, packets), move |result| Message::CallSignaling(id, result))
+    }
+
+    fn on_call_signaling(&mut self, update: tdlib_rs::types::UpdateNewCallSignalingData) -> Task<Message> {
+        let id = update.call_id;
+        let Some(call) = self.current_call(id) else { return Task::none() };
+        match call::decode_signaling(&update.data) {
+            Ok(data) => call.signaling.push(data).map_or_else(Task::none, |data| {
+                Self::deliver_call_signaling(id, call.user_id, vec![data])
+            }),
+            Err(error) => self.hang_up_call(Some(error)),
+        }
+    }
+
+    fn on_call_event(&mut self, event: ntgcalls::Event) -> Task<Message> {
+        use ntgcalls::{ConnState, Event};
+        match event {
+            Event::Signaling { call_id, user_id, data }
+                if self.current_call(call_id).is_some_and(|call| call.user_id == user_id) =>
+            {
+                Task::perform(call::send_signaling(call_id, data), move |result| Message::CallSignaling(call_id, result))
+            }
+            Event::Connection { call_id, user_id, state } => {
+                let Some(call) = self.current_call(call_id).filter(|call| call.user_id == user_id) else {
+                    return Task::none();
+                };
+                match state {
+                    ConnState::Connecting => call.phase = Phase::Connecting,
+                    ConnState::Connected => {
+                        let first = call.connected_at.is_none();
+                        call.connected();
+                        if first {
+                            ntgcalls::note(&format!("call {call_id} connected"));
+                            return Task::perform(call::log_streams(call_id, user_id), |()| Message::Done(Ok(())));
+                        }
+                    }
+                    ConnState::Failed | ConnState::Timeout => {
+                        return self.hang_up_call(Some("Call failed: no connection".into()));
+                    }
+                    ConnState::Closed => {}
+                }
+                Task::none()
+            }
+            _ => Task::none(),
         }
     }
 
@@ -2805,6 +3166,8 @@ impl App {
     fn on_update(&mut self, update: Update) -> Task<Message> {
         match update {
             Update::AuthorizationState(u) => return self.on_auth(u.authorization_state),
+            Update::Call(u) => return self.on_call_update(u.call),
+            Update::NewCallSignalingData(u) => return self.on_call_signaling(u),
             Update::NewChat(u) => {
                 let c = u.chat;
                 let last = c.last_message.map(Msg::from);
@@ -5037,6 +5400,9 @@ impl App {
                 Some(NKey::Alt('e') | NKey::Ctrl('.')) => return self.act(Action::Emoji),
                 Some(NKey::Alt('i')) => return self.act(Action::Profile),
                 // What plays, while writing about it: pause, nudge, quote the time.
+                Some(NKey::Alt('a')) => return self.answer_call(),
+                Some(NKey::Alt('x')) => return self.hang_up_call(None),
+                Some(NKey::Alt('m')) => return self.toggle_call_mic(),
                 Some(NKey::Alt('p')) => return self.toggle_pause(),
                 Some(NKey::Alt('h')) => {
                     self.seek(-SEEK);
@@ -6281,6 +6647,10 @@ impl App {
             ("h" | "help", _) => self.info(HELP),
             ("noh" | "nohl" | "nohlsearch", _) => self.clear_filter(),
             ("posts", arg) => return self.search_posts(arg),
+            ("call", None) => return self.start_call(),
+            ("answer", None) => return self.answer_call(),
+            ("hangup", None) => return self.hang_up_call(None),
+            ("mic", None) => return self.toggle_call_mic(),
             ("theme" | "colorscheme" | "colo", None) => {
                 let mut names: Vec<String> = Theme::ALL.iter().map(Theme::to_string).collect();
                 names.push("nvim (its colorscheme), nvim:name".into());
@@ -6636,6 +7006,7 @@ impl App {
                     Task::none()
                 }
             },
+            Action::Call => self.start_call(),
             Action::JumpPlaying => match self.voice.as_ref().map(|v| (v.chat_id, v.msg_id)) {
                 Some((chat_id, msg_id)) => {
                     self.select_chat(chat_id);

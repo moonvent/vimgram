@@ -39,6 +39,8 @@ font_size = 20          # optional: message text size (15 by default), the rest 
 font = "Inter"          # optional: UI family (Inter if installed, else system sans-serif); :font sets it
                         # "dyslexic" uses bundled OpenDyslexic
                         # "default" or "system" uses system sans-serif
+call_microphone = "USB" # optional: substring of a microphone name (any case)
+call_speaker = "USB"    # optional: substring of a speaker name (any case)
 ```
 
 Never commit or share these: they identify your app to Telegram.
@@ -78,6 +80,18 @@ cargo run --release
 iced can't draw COLRv1 color fonts, which is all Fedora ships for emoji, so
 `fetch-emoji.sh` puts Noto Color Emoji (bitmap version) into
 `~/.local/share/vimgram/fonts/`; without it emoji are blank.
+
+## Calls
+
+One-to-one voice calls are available on Linux. Run `scripts/fetch-ntgcalls.sh`
+to download ntgcalls 3.0.7 (LGPL-3.0). Vimgram loads `libntgcalls.so` at
+runtime from beside the executable or from `vendor/ntgcalls/lib`. Set
+`VIMGRAM_NTGCALLS` to an absolute path to use a different copy. Call logs
+are in `calls.log` in the data directory. Set `VIMGRAM_CALL_LOG=debug` for
+debug logging.
+`scripts/call-loopback.py --source mic` calls between two local ntgcalls
+peers, no Telegram needed, and says how loud the received audio was: a quick
+check that the microphone reaches a call.
 
 ## Keys
 
@@ -121,6 +135,10 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `p` / `P` | paste the clipboard at the end / start of the message; a copied image or file becomes an attachment |
 | `q` | record a voice message; `q`/`Enter` sends, `Esc` discards |
 | `Space` | play / pause voice message, music or video |
+| `gC`, `:call` | call the person in the open private chat |
+| `Alt-a`, `:answer` | answer an incoming call |
+| `Alt-x`, `:hangup` | hang up or decline a call |
+| `Alt-m`, `:mic` | mute or unmute the call microphone |
 | `gv`, click on the player bar | back to the voice message or music playing in another chat (the bar above the chat shows it; ✕ stops) |
 | `]` `+` / `[` `-` / `=` | speed up / down (0.25x–5x) / reset to 1x; voice messages, music, videos and round videos each remember their own speed |
 | `m` | mute or unmute the chat (under the cursor in the list, otherwise the open one) |

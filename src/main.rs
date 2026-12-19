@@ -4,6 +4,7 @@
 mod app;
 mod archive;
 mod autostart;
+mod call;
 mod clipboard;
 mod complete;
 mod config;
@@ -16,8 +17,10 @@ mod icon;
 mod instance;
 mod media;
 mod notify;
+mod ntgcalls;
 mod nvim;
 mod player;
+mod ring;
 mod stream;
 mod tg;
 mod tray;

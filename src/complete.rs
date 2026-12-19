@@ -16,9 +16,11 @@ const fn cmd(name: &'static str, aliases: &'static [&'static str], args: &'stati
 
 /// Every command `App::run_command` knows, in the order offered.
 pub const COMMANDS: &[Command] = &[
+    cmd("answer", &[], "", "answer an incoming call"),
     cmd("attach", &["a"], "path", "attach a file"),
     cmd("autostart", &[], "[on|off]", "start with the system"),
     cmd("bionic", &[], "[on|off]", "bold word starts"),
+    cmd("call", &[], "", "call the person in the open chat"),
     cmd("cleancache", &[], "[days]", "delete files unused for days (7)"),
     cmd("colorscheme", &["colo"], "[name]", "same as :theme"),
     cmd("date", &["d"], "01.05.2024", "jump to a day"),
@@ -26,8 +28,10 @@ pub const COMMANDS: &[Command] = &[
     cmd("export", &[], "[path]", "save the chat to a file"),
     cmd("folder", &["f"], "[name]", "go to a folder"),
     cmd("font", &[], "[size|family]", "text size or typeface"),
+    cmd("hangup", &[], "", "hang up or decline a call"),
     cmd("help", &["h"], "", "show the keys"),
     cmd("later", &["schedule"], "21:00, +30m", "send at a time"),
+    cmd("mic", &[], "", "toggle the call microphone"),
     cmd("nohlsearch", &["noh", "nohl"], "", "clear the search filter"),
     cmd("pinned", &["pin"], "", "jump to the pinned message"),
     cmd("pins", &[], "", "list pinned messages"),

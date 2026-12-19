@@ -99,6 +99,21 @@ pub async fn show(
     chat_id: i64,
     msg_id: i64,
 ) -> bool {
+    show_notification(title, body, image, icon, Some((chat_id, msg_id))).await
+}
+
+/// A ringing call uses its own notification, outside message read receipts.
+pub async fn call(title: String, body: String, image: Option<PathBuf>) -> bool {
+    show_notification(title, body, image, crate::icon::png_path(), None).await
+}
+
+async fn show_notification(
+    title: String,
+    body: String,
+    image: Option<PathBuf>,
+    icon: Option<PathBuf>,
+    message: Option<(i64, i64)>,
+) -> bool {
     let (tx, rx) = futures::channel::oneshot::channel();
     // A dedicated thread: waiting for a click can take hours, which would
     // starve tokio's blocking pool.
@@ -122,10 +137,10 @@ pub async fn show(
         }
         let mut clicked = false;
         #[cfg(not(target_os = "linux"))]
-        let _ = (chat_id, msg_id);
+        let _ = message;
         if let Ok(handle) = n.show() {
             #[cfg(target_os = "linux")]
-            let id = {
+            let id = if let Some((chat_id, msg_id)) = message {
                 let id = handle.id();
                 // Read while the notification was being prepared.
                 if read_up_to(chat_id) >= msg_id {
@@ -139,13 +154,17 @@ pub async fn show(
                     shown.remove(0);
                 }
                 shown.push(Shown { chat_id, msg_id, id });
-                id
+                Some(id)
+            } else {
+                None
             };
             if wait {
                 handle.wait_for_action(|action| clicked = action == "default");
                 // Closed or clicked: nothing left to withdraw.
                 #[cfg(target_os = "linux")]
-                shown().retain(|s| s.id != id);
+                if let Some(id) = id {
+                    shown().retain(|s| s.id != id);
+                }
             }
         }
         WAITING.fetch_sub(1, Ordering::SeqCst);
