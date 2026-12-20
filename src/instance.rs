@@ -88,6 +88,7 @@ mod imp {
         false
     }
 
+    #[cfg(not(target_os = "macos"))]
     unsafe extern "C" {
         fn close_range(first: u32, last: u32, flags: i32) -> i32;
     }
@@ -114,12 +115,26 @@ mod imp {
             .arg(std::process::id().to_string())
             .arg(exe)
             .args(args);
-        // SAFETY: only close_range runs between fork and exec. It keeps
-        // TDLib's open database (td.binlog is not close-on-exec, and its
-        // lock would stop the new TDLib) out of the shell and what it starts.
+        // Keep TDLib's database descriptors out of the shell so the next
+        // process can acquire the database lock after this one exits.
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: the hook only invokes the close_range system call.
         unsafe {
             command.pre_exec(|| {
                 close_range(3, u32::MAX, 0);
+                Ok(())
+            });
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: getdtablesize runs before fork. The hook only invokes
+        // fcntl, which is async-signal-safe.
+        unsafe {
+            let fd_limit = libc::getdtablesize();
+            command.pre_exec(move || {
+                for fd in 3..fd_limit {
+                    // Closed descriptors can be skipped.
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
                 Ok(())
             });
         }
