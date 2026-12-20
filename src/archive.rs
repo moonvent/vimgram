@@ -471,6 +471,7 @@ mod tests {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            bot_buttons: Vec::new(),
             poll: None,
         }
     }

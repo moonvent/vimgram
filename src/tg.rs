@@ -696,14 +696,14 @@ pub async fn delete(chat_id: i64, ids: Vec<i64>, revoke: bool) -> Res<()> {
         .map_err(err)
 }
 
-fn text_content(text: String) -> InputMessageContent {
+fn text_content(text: String, clear_draft: bool) -> InputMessageContent {
     InputMessageContent::InputMessageText(types::InputMessageText {
         text: types::FormattedText {
             text,
             entities: Vec::new(),
         },
         link_preview_options: None,
-        clear_draft: true,
+        clear_draft,
     })
 }
 
@@ -822,7 +822,151 @@ async fn send(chat_id: i64, content: InputMessageContent, options: SendOptions) 
 }
 
 pub async fn send_text(chat_id: i64, text: String, options: SendOptions) -> Res<()> {
-    send(chat_id, text_content(text), options).await
+    send(chat_id, text_content(text, true), options).await
+}
+
+/// A button or command sends independently of the text in the compose box.
+pub async fn send_bot_text(chat_id: i64, text: String, options: SendOptions) -> Res<()> {
+    send(chat_id, text_content(text, false), options).await
+}
+
+pub async fn start_bot(chat_id: i64, user_id: i64, parameter: String) -> Res<()> {
+    functions::send_bot_start_message(user_id, chat_id, parameter, client()).await.map(|_| ()).map_err(err)
+}
+
+pub async fn bot_commands(user_id: i64) -> Res<Vec<types::BotCommand>> {
+    let enums::UserFullInfo::UserFullInfo(info) = functions::get_user_full_info(user_id, client()).await.map_err(err)?;
+    Ok(info.bot_info.map_or_else(Vec::new, |bot| bot.commands))
+}
+
+pub async fn bot_callback(chat_id: i64, message_id: i64, data: String) -> Res<types::CallbackQueryAnswer> {
+    let payload = enums::CallbackQueryPayload::Data(types::CallbackQueryPayloadData { data });
+    let enums::CallbackQueryAnswer::CallbackQueryAnswer(answer) =
+        functions::get_callback_query_answer(chat_id, message_id, payload, client()).await.map_err(err)?;
+    Ok(answer)
+}
+
+#[derive(Debug, Clone)]
+pub enum BotAction {
+    Callback(String),
+    Url(String),
+    Copy(String),
+    User(i64),
+    SendText,
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotButton {
+    pub label: String,
+    pub action: BotAction,
+}
+
+pub type BotButtons = Vec<Vec<BotButton>>;
+
+pub fn inline_buttons(markup: Option<&enums::ReplyMarkup>) -> BotButtons {
+    use enums::InlineKeyboardButtonType as T;
+    let Some(enums::ReplyMarkup::InlineKeyboard(markup)) = markup else {
+        return Vec::new();
+    };
+    markup.rows.iter().filter(|row| !row.is_empty()).map(|row| {
+        row.iter().map(|button| BotButton {
+            label: button.text.clone(),
+            action: match &button.r#type {
+                T::Callback(b) => BotAction::Callback(b.data.clone()),
+                T::Url(b) => BotAction::Url(b.url.clone()),
+                T::CopyText(b) => BotAction::Copy(b.text.clone()),
+                T::User(b) => BotAction::User(b.user_id),
+                _ => BotAction::Unsupported,
+            },
+        }).collect()
+    }).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct BotKeyboard {
+    pub rows: BotButtons,
+    pub one_time: bool,
+    pub thread: i64,
+}
+
+pub fn reply_keyboard(markup: Option<&enums::ReplyMarkup>, thread: i64) -> Option<BotKeyboard> {
+    let Some(enums::ReplyMarkup::ShowKeyboard(markup)) = markup else {
+        return None;
+    };
+    let rows: BotButtons = markup.rows.iter().filter(|row| !row.is_empty()).map(|row| {
+        row.iter().map(|button| BotButton {
+            label: button.text.clone(),
+            action: match button.r#type {
+                enums::KeyboardButtonType::Text => BotAction::SendText,
+                _ => BotAction::Unsupported,
+            },
+        }).collect()
+    }).collect();
+    (!rows.is_empty()).then_some(BotKeyboard { rows, one_time: markup.one_time, thread })
+}
+
+pub async fn load_reply_keyboard(chat_id: i64, id: i64) -> Res<Option<BotKeyboard>> {
+    let enums::Message::Message(message) = functions::get_message(chat_id, id, client()).await.map_err(err)?;
+    Ok(reply_keyboard(message.reply_markup.as_ref(), message_thread(message.topic_id.as_ref())))
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineResult {
+    pub id: String,
+    pub label: String,
+    pub thumbnail: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InlinePage {
+    pub query_id: i64,
+    pub results: Vec<InlineResult>,
+    pub next_offset: String,
+}
+
+pub async fn inline_results(chat_id: i64, username: String, query: String, offset: String) -> Res<InlinePage> {
+    let enums::Chat::Chat(chat) = functions::search_public_chat(username, client()).await.map_err(err)?;
+    let enums::ChatType::Private(peer) = chat.r#type else {
+        return Err("Choose an inline bot".into());
+    };
+    let enums::User::User(user) = functions::get_user(peer.user_id, client()).await.map_err(err)?;
+    if !matches!(user.r#type, enums::UserType::Bot(bot) if bot.is_inline) {
+        return Err("This account doesn't support inline queries".into());
+    }
+    let enums::InlineQueryResults::InlineQueryResults(page) =
+        functions::get_inline_query_results(peer.user_id, chat_id, None, query, offset, client()).await.map_err(err)?;
+    let results = page.results.into_iter().map(InlineResult::from).collect();
+    Ok(InlinePage { query_id: page.inline_query_id, results, next_offset: page.next_offset })
+}
+
+impl From<enums::InlineQueryResult> for InlineResult {
+    fn from(result: enums::InlineQueryResult) -> Self {
+        use enums::InlineQueryResult as R;
+        let thumb = |thumbnail: Option<types::Thumbnail>| thumbnail.map(|thumb| thumb.file.id);
+        let (id, name, fallback, thumbnail) = match result {
+            R::Article(r) => (r.id, r.title, "Article", thumb(r.thumbnail)),
+            R::Contact(r) => (r.id, format!("{} {}", r.contact.first_name, r.contact.last_name), "Contact", thumb(r.thumbnail)),
+            R::Location(r) => (r.id, r.title, "Location", thumb(r.thumbnail)),
+            R::Venue(r) => (r.id, r.venue.title, "Venue", thumb(r.thumbnail)),
+            R::Game(r) => (r.id, r.game.title, "Game", None),
+            R::Animation(r) => (r.id, r.title, "GIF", thumb(r.animation.thumbnail)),
+            R::Audio(r) => (r.id, r.audio.title, "Audio", thumb(r.audio.album_cover_thumbnail)),
+            R::Document(r) => (r.id, r.title, "Document", thumb(r.document.thumbnail)),
+            R::Photo(r) => (r.id, r.title, "Photo", r.photo.sizes.first().map(|size| size.photo.id)),
+            R::Sticker(r) => (r.id, r.sticker.emoji, "Sticker", thumb(r.sticker.thumbnail)),
+            R::Video(r) => (r.id, r.title, "Video", thumb(r.video.thumbnail)),
+            R::VoiceNote(r) => (r.id, r.title, "Voice message", None),
+        };
+        let label = if name.trim().is_empty() { fallback.to_owned() } else { name };
+        InlineResult { id, label, thumbnail }
+    }
+}
+
+pub async fn send_inline_result(chat_id: i64, query_id: i64, result_id: String, options: SendOptions) -> Res<()> {
+    functions::send_inline_query_result_message(
+        chat_id, options.topic(), options.reply_to(), options.options(), query_id, result_id, false, client(),
+    ).await.map(|_| ()).map_err(err)
 }
 
 /// A poll to send.
@@ -1133,7 +1277,7 @@ async fn pinned(chat_id: i64) -> Res<Option<Msg>> {
 }
 
 pub async fn edit_text(chat_id: i64, message_id: i64, text: String) -> Res<()> {
-    functions::edit_message_text(chat_id, message_id, text_content(text), client())
+    functions::edit_message_text(chat_id, message_id, text_content(text, true), client())
         .await
         .map(|_| ())
         .map_err(err)
@@ -1172,12 +1316,35 @@ pub async fn remove_reaction(chat_id: i64, message_id: i64, kind: ReactionKind) 
         .map_err(err)
 }
 
-/// Where a t.me link points inside Telegram: a chat, maybe a message in it.
-pub async fn resolve_link(url: String) -> Res<(i64, Option<i64>)> {
+#[derive(Debug, Clone)]
+pub enum LinkTarget {
+    Chat(i64, Option<i64>),
+    Bot { chat_id: i64, user_id: i64, parameter: String, autostart: bool },
+}
+
+/// Where a Telegram link points: a chat, a message, or a bot to start.
+pub async fn resolve_link(url: String) -> Res<LinkTarget> {
+    if let Ok(enums::InternalLinkType::BotStart(link)) = functions::get_internal_link_type(url.clone(), client()).await {
+        let enums::Chat::Chat(chat) =
+            functions::search_public_chat(link.bot_username, client()).await.map_err(err)?;
+        let enums::ChatType::Private(peer) = chat.r#type else {
+            return Err("The link doesn't point to a bot".into());
+        };
+        let enums::User::User(user) = functions::get_user(peer.user_id, client()).await.map_err(err)?;
+        if !matches!(user.r#type, enums::UserType::Bot(_)) {
+            return Err("The link doesn't point to a bot".into());
+        }
+        return Ok(LinkTarget::Bot {
+            chat_id: chat.id,
+            user_id: peer.user_id,
+            parameter: link.start_parameter,
+            autostart: link.autostart,
+        });
+    }
     if let Ok(enums::MessageLinkInfo::MessageLinkInfo(info)) = functions::get_message_link_info(url.clone(), client()).await
         && info.chat_id != 0
     {
-        return Ok((info.chat_id, info.message.map(|m| m.id)));
+        return Ok(LinkTarget::Chat(info.chat_id, info.message.map(|m| m.id)));
     }
     // Not a message link: t.me/username opens the chat.
     let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
@@ -1187,7 +1354,7 @@ pub async fn resolve_link(url: String) -> Res<(i64, Option<i64>)> {
         .filter(|u| !u.is_empty() && !u.starts_with('+') && !["c", "joinchat", "addstickers", "share"].contains(u))
         .ok_or_else(|| format!("can't open {url} here"))?;
     let enums::Chat::Chat(chat) = functions::search_public_chat(username.to_owned(), client()).await.map_err(err)?;
-    Ok((chat.id, None))
+    Ok(LinkTarget::Chat(chat.id, None))
 }
 
 /// Load a chat TDLib may not know yet (the origin of a forward); fails
@@ -1866,6 +2033,9 @@ pub struct Msg {
     /// The poll or quiz the message carries.
     #[serde(default)]
     pub poll: Option<Poll>,
+    /// Live actions on this message. Archived messages have no active buttons.
+    #[serde(skip)]
+    pub bot_buttons: BotButtons,
     /// Every text it had, oldest first, while its history is shown (`gh`).
     #[serde(skip)]
     pub versions: Vec<Version>,
@@ -1999,6 +2169,7 @@ pub enum Style {
     Code,
     /// Hidden until shown.
     Spoiler,
+    BotCommand,
 }
 
 /// A link in a message's text: the byte range of `Msg::text` it covers.
@@ -2062,6 +2233,7 @@ pub fn styles(text: &types::FormattedText) -> Vec<Styled> {
                 T::Strikethrough => Style::Strike,
                 T::Code | T::Pre | T::PreCode(_) => Style::Code,
                 T::Spoiler => Style::Spoiler,
+                T::BotCommand => Style::BotCommand,
                 _ => return None,
             };
             let start = byte_offset(&text.text, e.offset);
@@ -2286,6 +2458,13 @@ pub fn reactions(info: Option<&types::MessageInteractionInfo>) -> Vec<Reaction> 
         .collect()
 }
 
+fn message_thread(topic: Option<&enums::MessageTopic>) -> i64 {
+    match topic {
+        Some(enums::MessageTopic::Thread(t)) => t.message_thread_id,
+        _ => 0,
+    }
+}
+
 impl From<types::Message> for Msg {
     fn from(m: types::Message) -> Self {
         let media = media(&m.content);
@@ -2321,10 +2500,8 @@ impl From<types::Message> for Msg {
             spoiler: media_spoiler(&m.content),
             preview: link_preview(&m.content),
             comments: comments(m.interaction_info.as_ref()),
-            thread: match &m.topic_id {
-                Some(enums::MessageTopic::Thread(t)) => t.message_thread_id,
-                _ => 0,
-            },
+            thread: message_thread(m.topic_id.as_ref()),
+            bot_buttons: inline_buttons(m.reply_markup.as_ref()),
             text,
             versions: Vec::new(),
             poll: poll(&m.content),
@@ -2381,6 +2558,7 @@ impl From<Record> for Msg {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            bot_buttons: Vec::new(),
             poll: None,
         }
     }
@@ -2775,7 +2953,7 @@ mod tests {
         let draft = types::DraftMessage {
             reply_to: SendOptions { reply_to: Some(42), ..SendOptions::default() }.reply_to(),
             date: 1,
-            input_message_text: text_content("half a thought".into()),
+            input_message_text: text_content("half a thought".into(), true),
             effect_id: 0,
             suggested_post_info: None,
         };
@@ -2905,6 +3083,43 @@ mod tests {
                 ("this", "https://a.b/c"),
             ]
         );
+    }
+
+    #[test]
+    fn code_and_bot_command_ranges_use_utf16_offsets() {
+        let code = "  printf(🙂)\n  :";
+        let text = types::FormattedText {
+            text: format!("🙂 /start\n{code}"),
+            entities: vec![
+                types::TextEntity { offset: 3, length: 6, r#type: enums::TextEntityType::BotCommand },
+                types::TextEntity {
+                    offset: 10,
+                    length: code.encode_utf16().count() as i32,
+                    r#type: enums::TextEntityType::PreCode(types::TextEntityTypePreCode { language: "sh".into() }),
+                },
+            ],
+        };
+        let styled: Vec<_> = styles(&text).into_iter()
+            .map(|s| (s.style, &text.text[s.start..s.end]))
+            .collect();
+        assert_eq!(styled, [(Style::BotCommand, "/start"), (Style::Code, code)]);
+        assert!(links(&text).is_empty());
+    }
+
+    #[test]
+    fn bot_keyboards_preserve_rows_and_callback_payloads() {
+        let markup: enums::ReplyMarkup = serde_json::from_str(r#"{
+            "@type": "replyMarkupInlineKeyboard",
+            "rows": [
+                [{"text":"Choose","icon_custom_emoji_id":"0","style":{"@type":"buttonStyleDefault"},"type":{"@type":"inlineKeyboardButtonTypeCallback","data":"AAH/"}}],
+                [{"text":"Copy","icon_custom_emoji_id":"0","style":{"@type":"buttonStyleDefault"},"type":{"@type":"inlineKeyboardButtonTypeCopyText","text":"  exact  "}}]
+            ]
+        }"#).unwrap();
+        let rows = inline_buttons(Some(&markup));
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0][0].action, BotAction::Callback(data) if data == "AAH/"));
+        assert!(matches!(&rows[1][0].action, BotAction::Copy(text) if text == "  exact  "));
+        assert!(reply_keyboard(Some(&markup), 0).is_none());
     }
 
     #[test]

@@ -70,10 +70,6 @@ const CACHE_DAYS: i32 = 7;
 const CHANNEL_CLEAN_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 pub const COMPOSE_ID: &str = "compose";
-/// Link of a spoiler in a message's text: this prefix and the message id.
-pub const SPOILER_LINK: &str = "spoiler:";
-/// Link of a time in a message: `timecode:<message id>:<which time>`.
-pub const TIMECODE_LINK: &str = "timecode:";
 /// `OpenChat::tag` of the list of pinned messages (`gP`), not a hashtag.
 pub const PINNED_TAG: &str = "📌";
 
@@ -81,7 +77,7 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
                     gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
-                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
+                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  [N]gx link  [N]gB bot button  :start  :bot  :keyboard  :inline @bot query  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
@@ -253,10 +249,29 @@ pub enum Message {
     ToLatest,
     /// A link in a message was clicked (or picked with `gx`).
     OpenLink(String),
+    CopyText(String),
+    RevealSpoiler(i64),
+    PlayTimecode(i64, usize),
+    SendBotCommand(i64, String),
+    StartBot,
+    BotStarted(i64, String, Result<(), String>),
+    ToggleBotMenu,
+    BotCommands(i64, Result<Vec<tdlib_rs::types::BotCommand>, String>),
+    InlineBotButton { chat_id: i64, id: i64, index: usize },
+    BotCallback { chat_id: i64, id: i64, result: Result<tdlib_rs::types::CallbackQueryAnswer, String> },
+    InlineResults { request: u64, result: Result<tg::InlinePage, String> },
+    SendInlineResult { query_id: i64, index: usize },
+    InlineResultSent { chat_id: i64, request: u64, result: Result<(), String> },
+    InlineNext,
+    CloseInline,
+    ToggleBotKeyboard,
+    BotKeyboardLoaded(i64, i64, Result<Option<tg::BotKeyboard>, String>),
+    ReplyBotButton { chat_id: i64, id: i64, index: usize },
+    BotKeyboardSent { chat_id: i64, id: i64, hide: bool, result: Result<(), String> },
     /// A t.me link resolved to a chat (and maybe a message in it).
     LinkResolved {
         from: Option<(i64, i64)>,
-        result: Result<(i64, Option<i64>), String>,
+        result: Result<tg::LinkTarget, String>,
     },
     /// The chat of a forward's origin is loaded: open it (at `msg_id`).
     GoTo {
@@ -465,11 +480,12 @@ impl Global {
     }
 }
 
-/// A destructive action waiting for confirmation.
+/// A prompt that owns the keyboard until dismissed.
 #[derive(Debug, Clone)]
 pub enum Confirm {
     Delete { chat_id: i64, ids: Vec<i64> },
     Leave { chat_id: i64, title: String },
+    BotAlert(String),
     /// Esc with nothing left to cancel.
     Quit,
 }
@@ -514,6 +530,7 @@ pub struct Chat {
     notify: ChatNotificationSettings,
     source: ChatType,
     writing: WritingPermissions,
+    reply_markup_id: i64,
     /// Order within each chat list the chat belongs to.
     positions: HashMap<ListKey, i64>,
     pub photo: Option<tg::ProfilePhoto>,
@@ -642,10 +659,27 @@ pub struct OpenChat {
     pub tag: Option<String>,
     /// The chat is a discussion group, showing the comments of a post.
     pub thread: Option<CommentThread>,
+    bot_start_parameter: Option<String>,
+    pub bot_starting: bool,
+    bot_started: bool,
+    pub bot_menu_open: bool,
+    pub bot_commands: Vec<tdlib_rs::types::BotCommand>,
+    pub inline_search: Option<InlineSearch>,
+    reply_keyboard: (i64, Option<tg::BotKeyboard>),
+    reply_keyboard_hidden: bool,
+    reply_keyboard_sending: bool,
     /// The message under the cursor when the wheel last moved the list:
     /// while the cursor stays on it, the list stays where the wheel left it
     /// (no bringing a tall message back to its edge).
     wheeled: Option<i64>,
+}
+
+pub struct InlineSearch {
+    request: u64,
+    username: String,
+    query: String,
+    pub page: Option<tg::InlinePage>,
+    pub busy: bool,
 }
 
 /// The comments of a channel post, shown in its discussion group.
@@ -698,6 +732,15 @@ impl OpenChat {
             preview: false,
             tag: None,
             thread: None,
+            bot_start_parameter: None,
+            bot_starting: false,
+            bot_started: false,
+            bot_menu_open: false,
+            bot_commands: Vec::new(),
+            inline_search: None,
+            reply_keyboard: (0, None),
+            reply_keyboard_hidden: false,
+            reply_keyboard_sending: false,
         }
     }
 
@@ -1044,6 +1087,9 @@ pub struct App {
     restart: bool,
     quitting: bool,
     pub call: Option<call::Call>,
+    bot_callbacks: HashSet<(i64, i64)>,
+    inline_request: u64,
+    inline_sends: HashMap<i64, Option<tg::Draft>>,
     ring: Option<ring::Ring>,
     creating_call: bool,
     /// Pending updates of a call we already declined can still arrive.
@@ -1294,6 +1340,9 @@ impl App {
             restart: false,
             quitting: false,
             call: None,
+            bot_callbacks: HashSet::new(),
+            inline_request: 0,
+            inline_sends: HashMap::new(),
             ring: None,
             creating_call: false,
             rejected_calls: HashSet::new(),
@@ -1891,6 +1940,7 @@ impl App {
             self.media_bars(),
             self.side_viewer(),
             self.sticker_suggestions.as_ref().is_some_and(|s| !s.items.is_empty()),
+            view::bot_controls_height(self),
         )
     }
 
@@ -1930,11 +1980,12 @@ impl App {
         self.sync_emoji();
         let profile = self.sync_profile();
         let stickers = self.refresh_sticker_suggestions();
+        let keyboard = self.sync_reply_keyboard();
         let read = self.end_preview();
         let follow = self.follow_compose_cursor();
         let draft = self.draft_changed();
         // Whatever changed, make sure what is on screen gets downloaded.
-        Task::batch([task, profile, stickers, read, follow, draft, self.fetch_visible(), self.sync_tray()])
+        Task::batch([task, profile, stickers, keyboard, read, follow, draft, self.fetch_visible(), self.sync_tray()])
     }
 
     fn suggestion_emoji(&self) -> Option<&'static str> {
@@ -2049,6 +2100,9 @@ impl App {
         let (Some(chat_id), Some(draft)) = (self.draft_chat, self.current_draft()) else {
             return Task::none();
         };
+        if let Some(pending) = self.inline_sends.get_mut(&chat_id) {
+            *pending = Some(draft.clone());
+        }
         if draft == self.draft_sent {
             return Task::none();
         }
@@ -2776,13 +2830,159 @@ impl App {
             }
             Message::Scroll(pane, delta) => self.on_scroll(pane, delta),
             Message::OpenLink(url) => self.open_link(url),
+            Message::CopyText(text) => {
+                self.info("Copied to clipboard");
+                iced::clipboard::write(text)
+            }
+            Message::RevealSpoiler(id) => {
+                self.reveal(id);
+                Task::none()
+            }
+            Message::PlayTimecode(id, index) => self.play_timecode(id, index),
+            Message::SendBotCommand(chat_id, text) => self.send_bot_command(chat_id, text),
+            Message::StartBot => self.start_bot(),
+            Message::BotStarted(chat_id, parameter, result) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id) {
+                    open.bot_starting = false;
+                    if result.is_ok() {
+                        open.bot_started = true;
+                        if open.bot_start_parameter.as_ref() == Some(&parameter) {
+                            open.bot_start_parameter = None;
+                        }
+                    }
+                }
+                self.handle(Message::Done(result))
+            }
+            Message::ToggleBotMenu => self.toggle_bot_menu(),
+            Message::BotCommands(chat_id, result) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id && open.bot_menu_open) {
+                    match result {
+                        Ok(commands) if !commands.is_empty() => open.bot_commands = commands,
+                        result => {
+                            open.bot_menu_open = false;
+                            self.info(result.err().unwrap_or_else(|| "This bot has no command menu".into()));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::InlineBotButton { chat_id, id, index } => self.inline_bot_button(chat_id, id, index),
+            Message::BotCallback { chat_id, id, result } => {
+                self.bot_callbacks.remove(&(chat_id, id));
+                if !self.open.as_ref().is_some_and(|open| open.id == chat_id) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(answer) => {
+                        let task = if answer.url.is_empty() { Task::none() } else { self.open_link(answer.url) };
+                        if !answer.text.is_empty() {
+                            if answer.show_alert && self.mode == Mode::Normal && self.confirm.is_none() {
+                                self.confirm = Some(Confirm::BotAlert(answer.text));
+                            } else {
+                                self.info(answer.text);
+                            }
+                        }
+                        task
+                    }
+                    Err(e) => self.handle(Message::Done(Err(e))),
+                }
+            }
+            Message::InlineResults { request, result } => {
+                if let Some(search) = self.open.as_mut().and_then(|open| open.inline_search.as_mut())
+                    .filter(|search| search.request == request)
+                {
+                    search.busy = false;
+                    match result {
+                        Ok(page) => search.page = Some(page),
+                        Err(error) => {
+                            if search.page.is_none() {
+                                self.open.as_mut().unwrap().inline_search = None;
+                            }
+                            self.error(error);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SendInlineResult { query_id, index } => self.send_inline_result(query_id, index),
+            Message::InlineResultSent { chat_id, request, result } => {
+                let draft = self.inline_sends.remove(&chat_id).flatten();
+                if let Some(open) = self.open.as_mut()
+                    && let Some(search) = open.inline_search.as_mut().filter(|search| search.request == request)
+                {
+                    search.busy = false;
+                    if result.is_ok() {
+                        open.inline_search = None;
+                    }
+                }
+                if result.is_ok() {
+                    // TDLib clears the chat draft when sending an inline result.
+                    if self.draft_chat == Some(chat_id) && self.current_draft().is_some() {
+                        self.draft_sent = tg::Draft::default();
+                        return self.save_draft();
+                    }
+                    if let Some(draft) = draft.filter(|draft| !draft.text.trim().is_empty())
+                        && self.chats.get(&chat_id).is_some_and(|chat| chat.draft.text.is_empty())
+                    {
+                        return Task::perform(tg::set_draft(chat_id, draft), Message::Done);
+                    }
+                }
+                self.handle(Message::Done(result))
+            }
+            Message::InlineNext => self.inline_next(),
+            Message::CloseInline => {
+                if let Some(open) = &mut self.open {
+                    open.inline_search = None;
+                }
+                Task::none()
+            }
+            Message::ToggleBotKeyboard => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.reply_keyboard.1.is_some()) {
+                    let blocked = open.inline_search.is_some() || open.bot_menu_open;
+                    open.inline_search = None;
+                    open.bot_menu_open = false;
+                    open.reply_keyboard_hidden = !blocked && !open.reply_keyboard_hidden;
+                }
+                Task::none()
+            }
+            Message::BotKeyboardLoaded(chat_id, id, result) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id && open.reply_keyboard.0 == id)
+                    && open.reply_keyboard.1.is_none()
+                {
+                    open.reply_keyboard.1 = result.ok().flatten();
+                }
+                Task::none()
+            }
+            Message::ReplyBotButton { chat_id, id, index } => self.reply_bot_button(chat_id, id, index),
+            Message::BotKeyboardSent { chat_id, id, hide, result } => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id && open.reply_keyboard.0 == id) {
+                    open.reply_keyboard_sending = false;
+                    if hide && result.is_ok() {
+                        open.reply_keyboard_hidden = true;
+                    }
+                }
+                self.handle(Message::Done(result))
+            }
             Message::ToLatest => self.to_latest(),
             Message::LinkResolved { from, result } => match result {
-                Ok((chat_id, msg_id)) => {
+                Ok(target) => {
                     if let Some(from) = from {
                         self.remember_jump(from);
                     }
-                    self.open_chat_at(chat_id, msg_id)
+                    match target {
+                        tg::LinkTarget::Chat(chat_id, msg_id) => self.open_chat_at(chat_id, msg_id),
+                        tg::LinkTarget::Bot { chat_id, user_id, parameter, autostart } => {
+                            let open = self.open_chat_at(chat_id, None);
+                            let start = self.open.as_mut().filter(|open| open.id == chat_id);
+                            if let Some(start) = start {
+                                start.bot_start_parameter = Some(parameter);
+                                if autostart {
+                                    return Task::batch([open, self.start_bot_as(user_id)]);
+                                }
+                            }
+                            open
+                        }
+                    }
                 }
                 Err(e) => {
                     self.error(format!("Can't open the link: {e}"));
@@ -3187,6 +3387,7 @@ impl App {
                     notify: c.notification_settings.clone(),
                     source: c.r#type,
                     writing: WritingPermissions::of(&c.permissions),
+                    reply_markup_id: c.reply_markup_message_id,
                     positions: HashMap::new(),
                     photo: chat_photo(c.photo.as_ref()),
                     draft: tg::Draft::of(c.draft_message.as_ref()),
@@ -3200,6 +3401,11 @@ impl App {
             Update::ChatDraftMessage(u) => {
                 if let Some(chat) = self.chats.get_mut(&u.chat_id) {
                     chat.draft = tg::Draft::of(u.draft_message.as_ref());
+                }
+            }
+            Update::ChatReplyMarkup(u) => {
+                if let Some(chat) = self.chats.get_mut(&u.chat_id) {
+                    chat.reply_markup_id = u.reply_markup_message_id;
                 }
             }
             Update::ChatPermissions(u) => {
@@ -3460,10 +3666,19 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.id == u.chat_id)
-                    && let Some(i) = open.position(u.message_id)
-                {
-                    open.msgs[i].edited = true;
+                if let Some(open) = self.open.as_mut().filter(|o| o.id == u.chat_id) {
+                    if let Some(i) = open.position(u.message_id) {
+                        let msg = &mut open.msgs[i];
+                        msg.edited = u.edit_date != 0;
+                        if msg.id == u.message_id {
+                            msg.bot_buttons = tg::inline_buttons(u.reply_markup.as_ref());
+                        }
+                    }
+                    if open.reply_keyboard.0 == u.message_id
+                        && let Some(keyboard) = &open.reply_keyboard.1
+                    {
+                        open.reply_keyboard.1 = tg::reply_keyboard(u.reply_markup.as_ref(), keyboard.thread);
+                    }
                 }
             }
             // `from_cache` only drops TDLib's local copy: not a deletion.
@@ -4319,6 +4534,13 @@ impl App {
                     wanted.push((file, Kind::of(sticker), size, media::PRIORITY_INLINE));
                 }
             }
+        }
+
+        if let Some(page) = self.open.as_ref().and_then(|open| open.inline_search.as_ref())
+            .and_then(|search| search.page.as_ref())
+        {
+            wanted.extend(page.results.iter().filter_map(|item| item.thumbnail)
+                .map(|file| (file, Kind::Image, Size::ZERO, media::PRIORITY_INLINE)));
         }
 
         let visible: HashSet<i32> = wanted.iter().map(|w| w.0).collect();
@@ -5931,6 +6153,7 @@ impl App {
                 self.info("Staying");
                 return Task::none();
             }
+            Some(Confirm::BotAlert(_)) => return Task::none(),
             Some(Confirm::Quit) if matches!(key, NKey::Char('y') | NKey::Enter) => return self.handle(Message::Quit),
             Some(Confirm::Quit) => {
                 self.info("Not quitting");
@@ -6647,6 +6870,25 @@ impl App {
             ("h" | "help", _) => self.info(HELP),
             ("noh" | "nohl" | "nohlsearch", _) => self.clear_filter(),
             ("posts", arg) => return self.search_posts(arg),
+            ("start", None) => return self.start_bot(),
+            ("inline", arg) => return self.inline_command(arg.unwrap_or("")),
+            ("bot", None) => return self.toggle_bot_menu(),
+            ("bot", Some(command)) => {
+                if let Some(chat_id) = self.open_bot().and(self.open.as_ref().map(|open| open.id)) {
+                    return self.send_bot_command(chat_id, format!("/{}", command.trim_start_matches('/')));
+                }
+                self.error("Open a chat with a bot first");
+            }
+            ("keyboard", None) => return self.handle(Message::ToggleBotKeyboard),
+            ("keyboard", Some(index)) => {
+                let button = index.parse::<usize>().ok().filter(|&n| n > 0);
+                if let Some((open, (id, _))) = self.open.as_ref().zip(self.bot_keyboard())
+                    && let Some(n) = button
+                {
+                    return self.reply_bot_button(open.id, id, n - 1);
+                }
+                self.error("Use :keyboard N with a bot reply keyboard");
+            }
             ("call", None) => return self.start_call(),
             ("answer", None) => return self.answer_call(),
             ("hangup", None) => return self.hang_up_call(None),
@@ -7020,6 +7262,14 @@ impl App {
             Action::Pinned => self.handle(Message::JumpPinned),
             Action::PinnedList => self.handle(Message::ListPinned),
             Action::GoToSource => self.go_to_source(),
+            Action::BotButton(index) => {
+                if let Some(m) = self.focused_message() {
+                    self.inline_bot_button(m.chat_id, m.id, index)
+                } else {
+                    self.error("Select a message first (l)");
+                    Task::none()
+                }
+            }
             Action::OpenLink(n) => {
                 let url = self.focused_message().map(|m| m.links.get(n.saturating_sub(1)).map(|l| l.url.clone()));
                 match url {
@@ -7270,24 +7520,249 @@ impl App {
         }
     }
 
+    pub fn open_bot(&self) -> Option<i64> {
+        let open = self.open.as_ref().filter(|open| open.thread.is_none())?;
+        let ChatType::Private(peer) = &self.chats.get(&open.id)?.source else {
+            return None;
+        };
+        self.users.get(&peer.user_id).filter(|user| user.bot && !user.deleted).map(|_| peer.user_id)
+    }
+
+    pub fn shows_bot_start(&self) -> bool {
+        self.open_bot().is_some() && self.open.as_ref().is_some_and(|open| {
+            open.bot_start_parameter.is_some()
+                || (!open.bot_started && !open.loading && self.chats.get(&open.id).is_some_and(|chat| chat.last.is_none()))
+        })
+    }
+
+    fn start_bot(&mut self) -> Task<Message> {
+        if let Some(user_id) = self.open_bot() {
+            return self.start_bot_as(user_id);
+        }
+        self.error("Open a chat with a bot first");
+        Task::none()
+    }
+
+    fn start_bot_as(&mut self, user_id: i64) -> Task<Message> {
+        let Some(open) = self.open.as_mut().filter(|open| !open.bot_starting) else {
+            return Task::none();
+        };
+        let chat_id = open.id;
+        let parameter = open.bot_start_parameter.clone().unwrap_or_default();
+        open.bot_starting = true;
+        Task::perform(tg::start_bot(chat_id, user_id, parameter.clone()), move |result| {
+            Message::BotStarted(chat_id, parameter.clone(), result)
+        })
+    }
+
+    fn toggle_bot_menu(&mut self) -> Task<Message> {
+        let Some(user_id) = self.open_bot() else {
+            self.error("Open a chat with a bot first");
+            return Task::none();
+        };
+        let open = self.open.as_mut().unwrap();
+        open.inline_search = None;
+        open.bot_menu_open = !open.bot_menu_open;
+        if !open.bot_menu_open {
+            return Task::none();
+        }
+        let chat_id = open.id;
+        Task::perform(tg::bot_commands(user_id), move |result| Message::BotCommands(chat_id, result))
+    }
+
+    fn send_bot_command(&mut self, chat_id: i64, text: String) -> Task<Message> {
+        let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id) else {
+            return Task::none();
+        };
+        open.bot_menu_open = false;
+        let options = SendOptions { thread: open.thread_root(), ..SendOptions::default() };
+        if !self.can_write_message() {
+            self.error("Can't send a bot command in this chat");
+            return Task::none();
+        }
+        Task::perform(tg::send_bot_text(chat_id, text, options), Message::Done)
+    }
+
+    fn inline_bot_button(&mut self, chat_id: i64, id: i64, index: usize) -> Task<Message> {
+        let button = self.open.as_ref()
+            .filter(|open| open.id == chat_id)
+            .and_then(|open| open.position(id).map(|i| &open.msgs[i]))
+            .filter(|m| !m.deleted && !m.scheduled)
+            .and_then(|m| m.bot_buttons.iter().flatten().nth(index))
+            .map(|button| button.action.clone());
+        match button {
+            Some(tg::BotAction::Callback(data)) => {
+                if !self.bot_callbacks.insert((chat_id, id)) {
+                    return Task::none();
+                }
+                Task::perform(tg::bot_callback(chat_id, id, data), move |result| Message::BotCallback { chat_id, id, result })
+            }
+            Some(tg::BotAction::Url(url)) => self.open_link(url),
+            Some(tg::BotAction::Copy(text)) => self.handle(Message::CopyText(text)),
+            Some(tg::BotAction::User(user)) => {
+                let from = (chat_id, id);
+                Task::perform(tg::private_chat(user), move |result| Message::GoTo { from, msg_id: None, result })
+            }
+            Some(_) => {
+                self.error("This type of bot button isn't supported");
+                Task::none()
+            }
+            None => {
+                self.error(format!("The message has no bot button #{}", index + 1));
+                Task::none()
+            }
+        }
+    }
+
+    fn inline_command(&mut self, arg: &str) -> Task<Message> {
+        match arg {
+            "next" => return self.inline_next(),
+            "close" => return self.handle(Message::CloseInline),
+            _ => {}
+        }
+        if let Some(index) = arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+            && let Some(page) = self.open.as_ref().and_then(|open| open.inline_search.as_ref())
+                .and_then(|search| search.page.as_ref())
+        {
+            return self.send_inline_result(page.query_id, index);
+        }
+        let (username, query) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+        let Some(username) = username.strip_prefix('@').filter(|name| !name.is_empty()) else {
+            self.error("Usage: :inline @bot [query], :inline N, :inline next, :inline close");
+            return Task::none();
+        };
+        if !self.can_write_message() {
+            self.error("Open a chat where you can send messages");
+            return Task::none();
+        }
+        self.inline_request += 1;
+        let request = self.inline_request;
+        let open = self.open.as_mut().unwrap();
+        let chat_id = open.id;
+        let (username, query) = (username.to_owned(), query.trim_start().to_owned());
+        open.bot_menu_open = false;
+        open.inline_search = Some(InlineSearch {
+            request, username: username.clone(), query: query.clone(), page: None, busy: true,
+        });
+        Task::perform(tg::inline_results(chat_id, username, query, String::new()), move |result| {
+            Message::InlineResults { request, result }
+        })
+    }
+
+    fn inline_next(&mut self) -> Task<Message> {
+        let Some(open) = &mut self.open else {
+            return Task::none();
+        };
+        let Some(search) = open.inline_search.as_mut().filter(|search| !search.busy) else {
+            return Task::none();
+        };
+        let Some(page) = search.page.as_ref().filter(|page| !page.next_offset.is_empty()) else {
+            self.info("There are no more inline results");
+            return Task::none();
+        };
+        self.inline_request += 1;
+        search.request = self.inline_request;
+        search.busy = true;
+        let request = search.request;
+        let fetch = tg::inline_results(open.id, search.username.clone(), search.query.clone(), page.next_offset.clone());
+        Task::perform(fetch, move |result| Message::InlineResults { request, result })
+    }
+
+    fn send_inline_result(&mut self, query_id: i64, index: usize) -> Task<Message> {
+        if !self.can_write_message() {
+            self.error("Can't send an inline result in this chat");
+            return Task::none();
+        }
+        let draft = self.current_draft().unwrap_or_else(|| self.draft_sent.clone());
+        let Some(open) = self.open.as_mut().filter(|open| !self.inline_sends.contains_key(&open.id)) else {
+            return Task::none();
+        };
+        let Some(search) = open.inline_search.as_mut().filter(|search| !search.busy) else {
+            return Task::none();
+        };
+        let Some(item) = search.page.as_ref().filter(|page| page.query_id == query_id)
+            .and_then(|page| page.results.get(index))
+        else {
+            self.error(format!("There is no inline result #{}", index + 1));
+            return Task::none();
+        };
+        search.busy = true;
+        let (chat_id, request, id) = (open.id, search.request, item.id.clone());
+        self.inline_sends.insert(chat_id, (self.draft_chat == Some(chat_id)).then_some(draft));
+        let options = SendOptions {
+            thread: open.thread_root(),
+            reply_to: if let Compose::Reply(id) = self.compose { Some(id) } else { None },
+            ..SendOptions::default()
+        };
+        Task::perform(tg::send_inline_result(chat_id, query_id, id, options), move |result| {
+            Message::InlineResultSent { chat_id, request, result }
+        })
+    }
+
+    fn sync_reply_keyboard(&mut self) -> Task<Message> {
+        let Some(open) = &mut self.open else {
+            return Task::none();
+        };
+        let chat_id = open.id;
+        let id = self.chats.get(&chat_id).map_or(0, |chat| chat.reply_markup_id);
+        if open.reply_keyboard.0 == id {
+            return Task::none();
+        }
+        open.reply_keyboard = (id, None);
+        open.reply_keyboard_hidden = false;
+        open.reply_keyboard_sending = false;
+        if id == 0 {
+            return Task::none();
+        }
+        Task::perform(tg::load_reply_keyboard(chat_id, id), move |result| Message::BotKeyboardLoaded(chat_id, id, result))
+    }
+
+    pub fn bot_keyboard(&self) -> Option<(i64, &tg::BotKeyboard)> {
+        let open = self.open.as_ref()?;
+        let (id, keyboard) = &open.reply_keyboard;
+        let keyboard = keyboard.as_ref().filter(|keyboard| keyboard.thread == open.thread_root())?;
+        self.can_write_message().then_some((*id, keyboard))
+    }
+
+    pub fn shows_bot_keyboard(&self) -> bool {
+        self.bot_keyboard().is_some() && self.open.as_ref().is_some_and(|open| {
+            !open.reply_keyboard_hidden && !open.bot_menu_open && open.inline_search.is_none()
+        })
+    }
+
+    fn reply_bot_button(&mut self, chat_id: i64, id: i64, index: usize) -> Task<Message> {
+        let Some((_, keyboard)) = self.bot_keyboard().filter(|(active, _)| *active == id) else {
+            return Task::none();
+        };
+        let Some(button) = keyboard.rows.iter().flatten().nth(index) else {
+            self.error(format!("The keyboard has no button #{}", index + 1));
+            return Task::none();
+        };
+        if !matches!(button.action, tg::BotAction::SendText) {
+            self.error("This type of bot button isn't supported");
+            return Task::none();
+        }
+        let (text, hide, thread) = (button.label.clone(), keyboard.one_time, keyboard.thread);
+        let private = self.chats.get(&chat_id).is_some_and(|chat| matches!(chat.source, ChatType::Private(_)));
+        let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id && !open.reply_keyboard_sending) else {
+            return Task::none();
+        };
+        open.reply_keyboard_sending = true;
+        let options = SendOptions { thread, reply_to: (!private).then_some(id), ..SendOptions::default() };
+        Task::perform(tg::send_bot_text(chat_id, text, options), move |result| Message::BotKeyboardSent { chat_id, id, hide, result })
+    }
+
     /// t.me links open here (at the post, `Ctrl-o` comes back); web and
     /// e-mail links in the system's browser or mail client.
     fn open_link(&mut self, url: String) -> Task<Message> {
-        if let Some((id, i)) = url.strip_prefix(TIMECODE_LINK).and_then(|r| r.split_once(':'))
-            && let (Ok(id), Ok(i)) = (id.parse(), i.parse())
-        {
-            return self.play_timecode(id, i);
-        }
-        if let Some(id) = url.strip_prefix(SPOILER_LINK).and_then(|id| id.parse().ok()) {
-            self.reveal(id);
-            return Task::none();
-        }
         if url.starts_with('#') {
             return self.show_tag(url);
         }
         let parsed = url::Url::parse(&url).ok();
         let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
-        if ["t.me", "telegram.me", "telegram.dog"].contains(&host.trim_start_matches("www.")) {
+        if parsed.as_ref().is_some_and(|u| u.scheme() == "tg")
+            || ["t.me", "telegram.me", "telegram.dog"].contains(&host.trim_start_matches("www."))
+        {
             let from = self.focused_message().map(|m| (m.chat_id, m.id));
             self.info(format!("Opening {url}…"));
             return Task::perform(tg::resolve_link(url), move |result| Message::LinkResolved { from, result });
@@ -8181,6 +8656,7 @@ mod tests {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            bot_buttons: Vec::new(),
             poll: None,
         }
     }

@@ -6,14 +6,14 @@ use iced::advanced::widget::{Id, Operation, operate, operation::{Outcome, Scroll
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, canvas, center, column, container, image, keyed_column, mouse_area, progress_bar, rich_text, row, rule, scrollable,
+    Column, Row, button, canvas, center, column, container, image, keyed_column, mouse_area, progress_bar, rich_text, row, rule, scrollable,
     slider, space, span, stack, text, tooltip,
 };
 use iced::mouse::Interaction;
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Rectangle, Size, Task, Theme, Vector, font};
 use iced_video_player::VideoPlayer;
 
-use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, SPOILER_LINK, TIMECODE_LINK, StickerSuggestions, VideoPlayback, VoicePlayback};
+use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, StickerSuggestions, VideoPlayback, VoicePlayback};
 use crate::call::{self, Phase};
 use crate::config;
 use crate::emoji::{self, Picker};
@@ -43,6 +43,9 @@ const READ_CURSOR_ALPHA: f32 = 0.55;
 const BIONIC_TAIL_ALPHA: f32 = 0.7;
 const MSG_LINE_HEIGHT: f32 = 1.5;
 const LINE_H: f32 = TEXT * MSG_LINE_HEIGHT;
+const BOT_ROW_H: f32 = 30.0;
+const BOT_ROW_GAP: f32 = 4.0;
+const BOT_VISIBLE_ROWS: usize = 3;
 const COMPOSE_LINE_H: f32 = TEXT * 1.35;
 const BUBBLE_PAD_X: f32 = 10.0;
 const MSG_PAD_X: f32 = 16.0;
@@ -191,12 +194,13 @@ pub fn messages_viewport(
     media_bars: usize,
     side: bool,
     stickers: bool,
+    bot_controls: f32,
 ) -> (f32, f32) {
     let panel = if emoji { emoji_width(size, side) } else { 0.0 };
     let width = pane_width(size, side) - 2.0 * MSG_PAD_X - MSG_AVATAR - MSG_AVATAR_GAP - panel;
     let compose = compose_height(compose, compose_text_width(size, emoji, side), banner);
     let stickers = if stickers { STICKER_SUGGESTIONS_H + 1.0 } else { 0.0 };
-    let height = chat_body_height(size, pinned, media_bars) - 1.0 - compose - stickers - LIST_BOTTOM;
+    let height = chat_body_height(size, pinned, media_bars) - 1.0 - compose - stickers - bot_controls - LIST_BOTTOM;
     (width.max(100.0), height.max(COMPOSE_LINE_H))
 }
 
@@ -421,6 +425,7 @@ fn message_height(m: &Msg, width: f32, text_max_width: f32) -> f32 {
         .sum();
     16.0 + 18.0 + reply + media_block_height(&m.media, width) + lines as f32 * LINE_H + poll + versions + preview + reactions
         + comments
+        + bot_rows_height(inline_bot_rows(m).len())
         + MSG_SPACING
 }
 
@@ -655,10 +660,19 @@ fn bionic_words(text: &str) -> Vec<(usize, usize, usize)> {
     words
 }
 
+#[derive(Clone)]
+enum TextClick {
+    Url(String),
+    Code(usize, usize),
+    BotCommand(usize, usize),
+    Spoiler,
+    Timecode(usize),
+}
+
 /// A message's text with its formatting: links underlined in the theme's
 /// color (clicking one opens it), bold, italic, code, and spoilers as solid
 /// blocks until shown. In Read mode, the cursor and the Visual selection.
-fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
+fn message_text<'a>(app: &App, m: &'a Msg) -> Element<'a, Message> {
     let palette = app.theme.palette();
     let hidden = app.hides(m);
     let reading = app.reading.as_ref().filter(|(id, _)| app.mode == Mode::Read && *id == m.id);
@@ -683,7 +697,7 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
     cuts.retain(|&c| m.text.is_char_boundary(c));
     cuts.sort_unstable();
     cuts.dedup();
-    let mut spans: Vec<text::Span<'a, String>> = Vec::new();
+    let mut spans: Vec<text::Span<'a, TextClick>> = Vec::new();
     for part in cuts.windows(2) {
         let (start, end) = (part[0], part[1]);
         let shown = &m.text[start..end];
@@ -692,7 +706,11 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
             .is_none()
             .then(|| stamps.iter().position(|c| c.start <= start && end <= c.end))
             .flatten();
-        let has = |style| m.styles.iter().any(|s| s.style == style && s.start <= start && end <= s.end);
+        let styled = |style| m.styles.iter().find(|s| {
+            s.style == style && s.start <= start && end <= s.end
+                && m.text.is_char_boundary(s.start) && m.text.is_char_boundary(s.end)
+        });
+        let has = |style| styled(style).is_some();
         if hidden && has(Style::Spoiler) {
             // Emoji keep their colors whatever the text color: blocks instead.
             let blank: String = fonts::emoji_runs(shown)
@@ -703,7 +721,7 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
                 span(blank)
                     .color(palette.text)
                     .background(palette.text)
-                    .link(format!("{SPOILER_LINK}{}", m.id)),
+                    .link(TextClick::Spoiler),
             );
             continue;
         }
@@ -731,20 +749,26 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
         } else {
             has(Style::Code).then(|| palette.text.scale_alpha(0.12))
         };
+        let code_span = styled(Style::Code);
+        let command = styled(Style::BotCommand).filter(|_| !m.deleted);
         for piece in emoji_spans(shown) {
             let mut piece = match piece.font {
                 Some(_) => piece,
                 None => piece.font(font),
             };
             piece = piece
-                .underline(link.is_some() || stamp.is_some() || has(Style::Underline))
+                .underline(code_span.is_none() && (link.is_some() || stamp.is_some() || command.is_some()) || has(Style::Underline))
                 .strikethrough(has(Style::Strike))
                 .background_maybe(code)
                 .color_maybe(tail);
-            if let Some(link) = link {
-                piece = piece.link(link.url.clone()).color(palette.primary);
+            if let Some(code) = code_span {
+                piece = piece.link(TextClick::Code(code.start, code.end));
+            } else if let Some(link) = link {
+                piece = piece.link(TextClick::Url(link.url.clone())).color(palette.primary);
             } else if let Some(i) = stamp {
-                piece = piece.link(format!("{TIMECODE_LINK}{}:{i}", m.id)).color(palette.primary);
+                piece = piece.link(TextClick::Timecode(i)).color(palette.primary);
+            } else if let Some(command) = command {
+                piece = piece.link(TextClick::BotCommand(command.start, command.end)).color(palette.primary);
             }
             spans.push(piece);
         }
@@ -755,7 +779,13 @@ fn message_text<'a>(app: &App, m: &Msg) -> Element<'a, Message> {
         .line_height(MSG_LINE_HEIGHT)
         .wrapping(Wrapping::WordOrGlyph)
         .style(move |t: &Theme| if deleted { muted_text(t) } else { text::Style::default() })
-        .on_link_click(Message::OpenLink);
+        .on_link_click(move |action| match action {
+            TextClick::Url(url) => Message::OpenLink(url),
+            TextClick::Code(start, end) => Message::CopyText(m.text[start..end].to_owned()),
+            TextClick::BotCommand(start, end) => Message::SendBotCommand(m.chat_id, m.text[start..end].to_owned()),
+            TextClick::Spoiler => Message::RevealSpoiler(m.id),
+            TextClick::Timecode(index) => Message::PlayTimecode(m.id, index),
+        });
     container(shown).max_width(text_max_width(app)).into()
 }
 
@@ -1487,6 +1517,9 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
         && !suggestions.items.is_empty()
     {
         body = body.push(sticker_suggestions(app, suggestions)).push(rule::horizontal(1));
+    }
+    if let Some(controls) = bot_controls(app, open) {
+        body = body.push(controls).push(rule::horizontal(1));
     }
     let body = body.push(compose(app)).height(Length::Fill);
     let body: Element<_> = match chat_sidebar(app, open) {
@@ -2429,8 +2462,13 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
     if app.hides(m) {
         keys.push(("Enter", "spoiler"));
     }
-    if !m.links.is_empty() {
-        keys.push(("gx", "link"));
+    match m.links.len() {
+        0 => {}
+        1 => keys.push(("gx", "link")),
+        _ => keys.push(("Ngx", "link #N")),
+    }
+    if !inline_bot_rows(m).is_empty() {
+        keys.push(("NgB", "bot button #N"));
     }
     if !app.message_timecodes(m).is_empty() {
         keys.push(("t/T", "play from time"));
@@ -2575,6 +2613,11 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
         body = body.push(preview_card(app, preview, width));
     }
 
+    let buttons = inline_bot_rows(m);
+    if !buttons.is_empty() {
+        let keyboard = bot_button_rows(buttons, |index| Message::InlineBotButton { chat_id: m.chat_id, id: m.id, index });
+        body = body.push(keyboard);
+    }
     if !m.reactions.is_empty() {
         body = body.push(reactions_row(app, m));
     }
@@ -3272,6 +3315,133 @@ fn sticker_suggestions<'a>(app: &'a App, suggestions: &'a StickerSuggestions) ->
     .into()
 }
 
+fn inline_bot_rows(m: &Msg) -> &[Vec<tg::BotButton>] {
+    if m.deleted || m.scheduled { &[] } else { &m.bot_buttons }
+}
+
+fn bot_rows_height(rows: usize) -> f32 {
+    rows as f32 * BOT_ROW_H + rows.saturating_sub(1) as f32 * BOT_ROW_GAP
+}
+
+fn bot_button<'a>(label: &str, action: Option<Message>) -> Element<'a, Message> {
+    bot_button_content(container(emoji_text(label).size(13).wrapping(Wrapping::None)).clip(true), action).into()
+}
+
+fn bot_button_content<'a>(content: impl Into<Element<'a, Message>>, action: Option<Message>) -> button::Button<'a, Message> {
+    button(container(content).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .height(BOT_ROW_H)
+        .padding([0, 8])
+        .style(button::secondary)
+        .on_press_maybe(action)
+}
+
+fn bot_button_rows<'a>(rows: &[Vec<tg::BotButton>], press: impl Fn(usize) -> Message) -> Column<'a, Message> {
+    let mut index = 0;
+    Column::with_children(rows.iter().map(|buttons| {
+        Row::with_children(buttons.iter().map(|item| {
+            let action = (!matches!(item.action, tg::BotAction::Unsupported)).then(|| press(index));
+            index += 1;
+            bot_button(&format!("{index}  {}", item.label), action)
+        })).spacing(BOT_ROW_GAP).into()
+    })).spacing(BOT_ROW_GAP).width(Length::Fill)
+}
+
+fn bot_panel_rows(app: &App, open: &OpenChat) -> usize {
+    if let Some(search) = &open.inline_search {
+        search.page.as_ref().map_or(1, |page| page.results.len().clamp(1, BOT_VISIBLE_ROWS))
+    } else if open.bot_menu_open {
+        open.bot_commands.len().clamp(1, BOT_VISIBLE_ROWS)
+    } else if let Some((_, keyboard)) = app.bot_keyboard().filter(|_| app.shows_bot_keyboard()) {
+        keyboard.rows.len().min(BOT_VISIBLE_ROWS)
+    } else {
+        0
+    }
+}
+
+pub fn bot_controls_height(app: &App) -> f32 {
+    let Some(open) = &app.open else {
+        return 0.0;
+    };
+    if open.inline_search.is_none() && app.open_bot().is_none() && app.bot_keyboard().is_none() {
+        return 0.0;
+    }
+    let rows = bot_panel_rows(app, open);
+    (if rows == 0 { BOT_ROW_H } else { BOT_ROW_H + BOT_ROW_GAP + bot_rows_height(rows) })
+        + 2.0 * BOT_ROW_GAP + 1.0
+}
+
+fn bot_panel_note(label: &str) -> Column<'_, Message> {
+    column![container(text(label).size(13)).height(BOT_ROW_H).align_y(Alignment::Center)]
+}
+
+fn bot_controls<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Message>> {
+    if bot_controls_height(app) == 0.0 {
+        return None;
+    }
+    let keyboard = app.bot_keyboard();
+    let mut controls = row![].spacing(BOT_ROW_GAP);
+    if let Some(search) = &open.inline_search {
+        if search.page.as_ref().is_some_and(|page| !page.next_offset.is_empty()) {
+            controls = controls.push(bot_button("Next results", (!search.busy).then_some(Message::InlineNext)));
+        }
+        controls = controls.push(bot_button("Close inline results", Some(Message::CloseInline)));
+    } else {
+        if app.open_bot().is_some() {
+            if app.shows_bot_start() {
+                let action = (!open.bot_starting).then_some(Message::StartBot);
+                controls = controls.push(bot_button(if open.bot_starting { "Starting…" } else { "Start bot" }, action));
+            }
+            let label = if open.bot_menu_open { "Hide commands" } else { "Bot commands" };
+            controls = controls.push(bot_button(label, Some(Message::ToggleBotMenu)));
+        }
+        if keyboard.is_some() {
+            let label = if app.shows_bot_keyboard() { "Hide bot keyboard" } else { "Show bot keyboard" };
+            controls = controls.push(bot_button(label, Some(Message::ToggleBotKeyboard)));
+        }
+    }
+    let mut body = column![controls].spacing(BOT_ROW_GAP);
+    let rows = bot_panel_rows(app, open);
+    if rows > 0 {
+        let content = if let Some(search) = &open.inline_search {
+            match &search.page {
+                Some(page) if page.results.is_empty() => bot_panel_note("No inline results"),
+                Some(page) => Column::with_children(page.results.iter().enumerate().map(|(index, item)| {
+                    let preview = item.thumbnail.and_then(|id| app.media.get(id)).and_then(|item| match item {
+                        Loaded::Image(handle) => Some(image(handle.clone()).width(24).height(24)),
+                        _ => None,
+                    });
+                    let label = format!("{}  {}", index + 1, item.label);
+                    let mut line = row![].spacing(8).align_y(Alignment::Center);
+                    if let Some(preview) = preview {
+                        line = line.push(preview);
+                    }
+                    line = line.push(emoji_text(&label).size(13).wrapping(Wrapping::None));
+                    let action = (!search.busy).then_some(Message::SendInlineResult { query_id: page.query_id, index });
+                    bot_button_content(container(line).clip(true), action).into()
+                })).spacing(BOT_ROW_GAP),
+                None => bot_panel_note("Loading inline results…"),
+            }
+        } else if open.bot_menu_open {
+            if open.bot_commands.is_empty() {
+                bot_panel_note("Loading commands…")
+            } else {
+                Column::with_children(open.bot_commands.iter().map(|command| {
+                    let cmd = format!("/{}", command.command);
+                    bot_button(&format!("{cmd}  {}", command.description), Some(Message::SendBotCommand(open.id, cmd)))
+                })).spacing(BOT_ROW_GAP)
+            }
+        } else {
+            let (id, keyboard) = keyboard?;
+            bot_button_rows(&keyboard.rows, |index| Message::ReplyBotButton { chat_id: open.id, id, index })
+        };
+        let page = open.inline_search.as_ref().and_then(|search| search.page.as_ref());
+        let panel = scrollable(content).height(bot_rows_height(rows)).width(Length::Fill);
+        body = body.push(keyed_column([(page.map(|page| page.query_id), panel.into())]));
+    }
+    Some(container(body).padding([BOT_ROW_GAP, MSG_PAD_X]).width(Length::Fill).into())
+}
+
 fn compose(app: &App) -> Element<'_, Message> {
     if let Some(chat) = app.open.as_ref().filter(|o| app.read_only(o.id)).and_then(|o| app.chats.get(&o.id)) {
         return channel_bar(app, chat);
@@ -3595,6 +3765,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
                     let what = if ids.len() > 1 { "these messages" } else { "this message" };
                     (format!("Delete {what}?"), &[("y", "for everyone"), ("m", "only for me"), ("n/Esc", "cancel")])
                 }
+                Some(Confirm::BotAlert(message)) => (message.clone(), &[("Enter/Esc", "dismiss")]),
                 Some(Confirm::Leave { title, .. }) => (format!("Leave {title}?"), &[("y/Enter", "leave"), ("n/Esc", "stay")]),
                 _ => ("Quit vimgram?".to_owned(), &[("y/Enter", "quit"), ("n/Esc", "stay")]),
             };
@@ -3764,8 +3935,8 @@ mod tests {
     fn side_viewer_takes_half_of_the_chat_pane() {
         let size = Size::new(1416.0, 800.0);
         let input = Input::default();
-        let (full, _) = messages_viewport(size, &input, false, false, false, 0, false, false);
-        let (side, _) = messages_viewport(size, &input, false, false, false, 0, true, false);
+        let (full, _) = messages_viewport(size, &input, false, false, false, 0, false, false, 0.0);
+        let (side, _) = messages_viewport(size, &input, false, false, false, 0, true, false, 0.0);
         assert_eq!(side_width(size), 500.0);
         assert_eq!(full - side, 501.0);
     }
@@ -3849,6 +4020,7 @@ mod tests {
             comments: None,
             thread: 0,
             versions: Vec::new(),
+            bot_buttons: Vec::new(),
             poll: None,
         }
     }

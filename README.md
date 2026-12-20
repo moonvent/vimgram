@@ -93,6 +93,21 @@ debug logging.
 peers, no Telegram needed, and says how loud the received audio was: a quick
 check that the microphone reaches a call.
 
+## Bots
+
+In a bot chat, use **Start bot** or `:start` to start it. Private bot links
+can also pass a start parameter. Use **Bot commands** or `:bot` to see the
+bot's command menu, or send a command directly with `:bot help` or `/help`.
+
+Click an inline button below a message, or select the message and use `gB`
+for the first button and `3gB` for the third. Reply keyboards appear above
+the compose box. Use `:keyboard` to toggle one and `:keyboard 3` to press its
+third button. Both keyboards count left to right, then top to bottom.
+
+In a writable chat, use `:inline @bot query` to search through an inline bot.
+Click a result or use `:inline 3` to send the third result. Use `:inline next`
+to see the next page and `:inline close` to dismiss the results.
+
 ## Keys
 
 Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `[`).
@@ -119,7 +134,8 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `gp`, click on the pinned bar, `:pin` | jump to the pinned message the bar shows (the newest one above the cursor; `3 / 5` on the right counts them, the oldest is 1); `gp` again goes to the one before it, round to the newest; after it `n` / `N` go to the older / newer pinned messages |
 | `gP`, click on the `3 / 5` counter, `:pins` | only the pinned messages, oldest at the top, the cursor on the one the bar showed; `Enter` (on one without media to open) or `Esc` goes to the one under the cursor among all messages |
 | `gf`, click on the reply quote or "Forwarded from" | go to the original of a forwarded message (channel posts and Saved Messages say where it is; otherwise its author's chat), or to the message replied to |
-| `gx`, `2gx`, click on a link | open the (n-th) link of the message: t.me links and @mentions open here, at the post; web and e-mail links in the browser; a #hashtag shows only the chat's messages with it (`Esc` shows all again, at the message under the cursor) |
+| `gx`, `3gx`, click on a link | open the first, third, or clicked link of the message, counting in text order: t.me links and @mentions open here, at the post; web and e-mail links in the browser; a #hashtag shows only the chat's messages with it (`Esc` shows all again, at the message under the cursor) |
+| click on monospace text | copy the full inline code span or code block to the clipboard |
 | `gu`, `gk` | the first unread message of the topmost private chat (`gu`) or channel (`gk`) with unread ones, opened in the folder it is in |
 | `gc`, click on "💬 N comments" | the comments of a channel post: `i` comments, `r` answers a comment, `Esc` (or `Ctrl-o`) goes back to the post |
 | `Ctrl-o`, `Ctrl-i` | back to the chat (and message, and folder) you came from — by `gu`/`gk`, `gf`, `gc`, a t.me link or opening another chat — and forward again |

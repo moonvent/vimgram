@@ -181,6 +181,8 @@ pub enum Action {
     Mark,
     /// Open the n-th (1-based) link of the message (`gx`, `2gx`).
     OpenLink(usize),
+    /// Press the n-th inline button of the message (`gB`, `2gB`).
+    BotButton(usize),
     /// Back to where `gf` came from (`Ctrl-o`).
     JumpBack,
     /// Forward again to where `Ctrl-o` came back from (`Ctrl-i`).
@@ -238,7 +240,8 @@ impl Pending {
             (Some('g'), NKey::Char('y')) => Some(Action::ReadText),
             (Some('g'), NKey::Char('h')) => Some(Action::Versions),
             (Some('g'), NKey::Char('b')) => Some(Action::Bionic),
-            (Some('g'), NKey::Char('x')) => Some(Action::OpenLink(explicit.unwrap_or(1))),
+            (Some('g'), NKey::Char('x')) => Some(Action::OpenLink(count)),
+            (Some('g'), NKey::Char('B')) => Some(Action::BotButton(count - 1)),
             (Some('g'), NKey::Char('e')) => Some(Action::Emoji),
             (Some('g'), NKey::Char('i')) => Some(Action::Profile),
             (Some('g'), NKey::Char(key @ ('o' | 'O'))) => Some(Action::Document {
@@ -1185,7 +1188,8 @@ mod tests {
         assert_eq!(feed("gccc"), vec![Action::Comments, Action::Edit]);
         assert_eq!(feed("Vjf"), vec![Action::Visual, Action::Down(1), Action::Forward]);
         assert_eq!(feed("vjvf"), vec![Action::Mark, Action::Down(1), Action::Mark, Action::Forward]);
-        assert_eq!(feed("gx2gx"), vec![Action::OpenLink(1), Action::OpenLink(2)]);
+        assert_eq!(feed("gx3gx12gx"), vec![Action::OpenLink(1), Action::OpenLink(3), Action::OpenLink(12)]);
+        assert_eq!(feed("gB3gB"), vec![Action::BotButton(0), Action::BotButton(2)]);
         let mut p = Pending::default();
         assert_eq!(p.feed(NKey::Ctrl('h')), Some(Action::FocusChats));
         assert_eq!(p.feed(NKey::Ctrl('l')), Some(Action::FocusMessages));
