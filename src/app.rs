@@ -80,7 +80,7 @@ pub const PINNED_TAG: &str = "📌";
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
-                    gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
+                    gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-v/:mic microphone  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  gx link  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
@@ -5402,7 +5402,8 @@ impl App {
                 // What plays, while writing about it: pause, nudge, quote the time.
                 Some(NKey::Alt('a')) => return self.answer_call(),
                 Some(NKey::Alt('x')) => return self.hang_up_call(None),
-                Some(NKey::Alt('m')) => return self.toggle_call_mic(),
+                // Not Alt-m: window managers with Alt as the modifier often exit on it.
+                Some(NKey::Alt('v')) => return self.toggle_call_mic(),
                 Some(NKey::Alt('p')) => return self.toggle_pause(),
                 Some(NKey::Alt('h')) => {
                     self.seek(-SEEK);
