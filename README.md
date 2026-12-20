@@ -138,7 +138,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `gC`, `:call` | call the person in the open private chat |
 | `Alt-a`, `:answer` | answer an incoming call |
 | `Alt-x`, `:hangup` | hang up or decline a call |
-| `Alt-v`, `:mic` | mute or unmute the call microphone (not Alt-m: Hyprland setups often bind it to exit) |
+| `Alt-m`, `:mic` | mute or unmute the call microphone |
 | `gv`, click on the player bar | back to the voice message or music playing in another chat (the bar above the chat shows it; ✕ stops) |
 | `]` `+` / `[` `-` / `=` | speed up / down (0.25x–5x) / reset to 1x; voice messages, music, videos and round videos each remember their own speed |
 | `m` | mute or unmute the chat (under the cursor in the list, otherwise the open one) |

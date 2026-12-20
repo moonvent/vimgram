@@ -1310,7 +1310,7 @@ fn call_bar(app: &App) -> Option<Element<'_, Message>> {
         keys.push(("Alt-a", "answer"));
     }
     if call.can_mute() {
-        keys.push(("Alt-v", "mic"));
+        keys.push(("Alt-m", "mic"));
     }
     if call.phase != Phase::Ending {
         keys.push(("Alt-x", "hang up"));
