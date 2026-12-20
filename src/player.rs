@@ -608,8 +608,8 @@ mod tests {
         let _ = std::fs::remove_file(&thumb.path);
     }
 
-    /// A video 330 px wide has NV12 rows of 332 bytes: the frames must say
-    /// so, or the player shears the picture.
+    /// A 330 px wide NV12 video has padded rows. The frames must describe
+    /// the padding so the player displays them without shearing.
     #[test]
     fn padded_rows_are_described() {
         gst::init().unwrap();
@@ -637,7 +637,10 @@ mod tests {
         let _ = pipeline.set_state(gst::State::Null);
         let _ = std::fs::remove_file(&path);
         let meta = sample.buffer().unwrap().meta::<gstreamer_video::VideoMeta>().expect("a VideoMeta");
-        assert_eq!((meta.width(), meta.stride()[0]), (330, 332));
+        assert_eq!(meta.width(), 330);
+        // The decoder can align rows more strictly than the default NV12 layout.
+        let stride = meta.stride()[0];
+        assert!(stride > 330, "expected a padded row, got a stride of {stride}");
     }
 
     #[test]
