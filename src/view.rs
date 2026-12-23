@@ -30,7 +30,7 @@ use codes::{code_label, cornered, covered, key_label, over};
 pub use shared::{shared_grid, shared_thumb};
 
 pub const FOLDER_W: f32 = 76.0;
-const FOLDER_ROW_H: f32 = 72.0;
+const FOLDER_ROW_H: f32 = 66.0;
 pub const SIDEBAR_W: f32 = 340.0;
 pub const CHAT_ROW_H: f32 = 72.0;
 /// Two lines of 13px preview text.
@@ -990,7 +990,7 @@ fn folder_strip(app: &App) -> Element<'_, Message> {
             );
         }
         // In the corner, below the name: the name takes its whole line.
-        let item = over(item, container(key_label(format!("{}gt", i + 1))).padding([3, 2]).into());
+        let item = over(item, container(key_label(format!("{}gt", i + 1))).padding([2, 2]).into());
         mouse_area(
             container(item)
                 .width(Length::Fill)
