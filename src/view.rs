@@ -13,7 +13,7 @@ use iced::mouse::Interaction;
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Rectangle, Size, Task, Theme, Vector, font};
 use iced_video_player::VideoPlayer;
 
-use crate::app::{App, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, StickerSuggestions, VideoPlayback, VoicePlayback};
+use crate::app::{App, Target, Auth, Busy, Chat, Compose, Confirm, Download, Focus, Message, Pane, COMPOSE_ID, OpenChat, ProfileGallery, ProfileRow, StickerSuggestions, VideoPlayback, VoicePlayback};
 use crate::call::{self, Phase};
 use crate::config;
 use crate::emoji::{self, Picker};
@@ -24,8 +24,13 @@ use crate::player::{self, SpeedKind};
 use crate::tg::{self, ChatKind, FileRef, Media, Membership, Msg, Presence, Preview, ReactionKind, Sender, Style, Version, fmt_count, fmt_duration, fmt_size};
 use crate::vim::{Input, Mode};
 
+pub mod codes;
+mod shared;
+use codes::{code_label, cornered, covered, key_label, over};
+pub use shared::{shared_grid, shared_thumb};
+
 pub const FOLDER_W: f32 = 76.0;
-const FOLDER_ROW_H: f32 = 64.0;
+const FOLDER_ROW_H: f32 = 72.0;
 pub const SIDEBAR_W: f32 = 340.0;
 pub const CHAT_ROW_H: f32 = 72.0;
 /// Two lines of 13px preview text.
@@ -207,7 +212,7 @@ pub fn messages_viewport(
 /// On-screen size of a single media item: scaled down to fit, never up.
 pub fn media_size(media: &Media, width: f32) -> Size {
     let max = match media {
-        Media::Photo { .. } => PHOTO_MAX,
+        Media::Photo { .. } | Media::Locked { .. } => PHOTO_MAX,
         Media::Video { round: true, .. } => Size::new(ROUND_VIDEO, ROUND_VIDEO),
         Media::Video { .. } => VIDEO_MAX,
         Media::Animation { .. } => GIF_MAX,
@@ -310,6 +315,16 @@ fn poll_who(option: &tg::PollOption) -> Option<String> {
 
 fn poll_button_shown(poll: &tg::Poll) -> bool {
     poll.multiple() && poll.open() && !poll.voted()
+}
+
+/// A click on an option answers it.
+fn poll_pickable(poll: &tg::Poll) -> bool {
+    poll.open() && !poll.show_results()
+}
+
+/// A public poll tells who voted.
+fn poll_names_voters(poll: &tg::Poll) -> bool {
+    !poll.anonymous && poll.show_results() && poll.total_voters > 0
 }
 
 fn poll_explained(poll: &tg::Poll) -> Option<&str> {
@@ -789,7 +804,7 @@ fn message_text<'a>(app: &App, m: &'a Msg) -> Element<'a, Message> {
     container(shown).max_width(text_max_width(app)).into()
 }
 
-fn muted(theme: &Theme) -> Color {
+pub fn muted(theme: &Theme) -> Color {
     theme.palette().text.scale_alpha(0.6)
 }
 
@@ -962,7 +977,7 @@ fn folder_strip(app: &App) -> Element<'_, Message> {
             container(label)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding([10, 4])
+                .padding([6, 4])
                 .align_x(Alignment::Center)
         ];
         // Like Telegram: the unread counter sits on the icon's corner.
@@ -974,6 +989,8 @@ fn folder_strip(app: &App) -> Element<'_, Message> {
                     .align_x(Alignment::End),
             );
         }
+        // In the corner, below the name: the name takes its whole line.
+        let item = over(item, container(key_label(format!("{}gt", i + 1))).padding([3, 2]).into());
         mouse_area(
             container(item)
                 .width(Length::Fill)
@@ -1280,11 +1297,11 @@ fn player_bar(app: &App) -> Option<Element<'_, Message>> {
         }
         None => ("…", 0.0, "loading…".to_owned()),
     };
-    let button = |label: &'static str, message: Message| {
+    let button = |label: &'static str, key: &'static str, message: Message| {
         mouse_area(
-            container(text(label).size(16).style(primary_text))
-                .width(28)
-                .height(28)
+            container(column![text(label).size(16).line_height(1.1).style(primary_text), key_label(key)].align_x(Alignment::Center))
+                .width(40)
+                .height(PLAYER_H)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
@@ -1302,9 +1319,9 @@ fn player_bar(app: &App) -> Option<Element<'_, Message>> {
     .spacing(5)
     .width(Length::Fill);
     let bar = row![
-        button(icon, Message::PauseVoice),
+        button(icon, "Alt-p", Message::PauseVoice),
         mouse_area(info).on_press(Message::JumpPlaying).interaction(Interaction::Pointer),
-        button("✕", Message::StopVoice),
+        button("✕", "gS", Message::StopVoice),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1335,29 +1352,18 @@ fn call_bar(app: &App) -> Option<Element<'_, Message>> {
     if call.muted {
         state.push_str(" · mic off");
     }
-    let mut keys = Vec::new();
-    if call.phase == Phase::Ringing {
-        keys.push(("Alt-a", "answer"));
-    }
-    if call.can_mute() {
-        keys.push(("Alt-m", "mic"));
-    }
-    if call.phase != Phase::Ending {
-        keys.push(("Alt-x", "hang up"));
-    }
-
-    let button = |label: &'static str, color: Color, emoji: bool, message: Message| {
-        let label = text(label).size(16).color(color);
+    let button = |label: &'static str, key: &'static str, color: Color, emoji: bool, message: Message| {
+        let label = text(label).size(16).line_height(1.1).color(color);
         let label = if emoji { label.font(EMOJI) } else { label };
         mouse_area(
-            container(label)
-                .width(28)
-                .height(28)
+            container(column![label, key_label(key)].align_x(Alignment::Center))
+                .width(44)
+                .height(PLAYER_H - 6.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(move |_| container::Style {
                     background: Some(color.scale_alpha(0.12).into()),
-                    border: iced::border::rounded(14),
+                    border: iced::border::rounded(8),
                     ..Default::default()
                 }),
         )
@@ -1367,12 +1373,9 @@ fn call_bar(app: &App) -> Option<Element<'_, Message>> {
     let palette = app.theme.palette();
     let mut bar = row![].spacing(10).align_y(Alignment::Center);
     if call.phase == Phase::Ringing {
-        bar = bar.push(button("✓", palette.success, false, Message::CallAnswer));
+        bar = bar.push(button("✓", "Alt-a", palette.success, false, Message::CallAnswer));
     }
-    let details = row![
-        text(call.emojis.join(" ")).font(EMOJI).size(12).style(muted_text),
-        with_keys(app, String::new(), muted(&app.theme), &keys).size(12),
-    ].align_y(Alignment::Center);
+    let details = text(call.emojis.join(" ")).font(EMOJI).size(12).style(muted_text);
     let info = column![
         row![
             text("📞").size(13).font(EMOJI),
@@ -1384,10 +1387,10 @@ fn call_bar(app: &App) -> Option<Element<'_, Message>> {
     bar = bar.push(mouse_area(info).on_press(Message::CallOpenChat(call.user_id)).interaction(Interaction::Pointer));
     if call.can_mute() {
         let icon = if call.muted { "🔇" } else { "🎤" };
-        bar = bar.push(button(icon, palette.primary, true, Message::CallMic));
+        bar = bar.push(button(icon, "Alt-m", palette.primary, true, Message::CallMic));
     }
     if call.phase != Phase::Ending {
-        bar = bar.push(button("✕", palette.danger, false, Message::CallHangUp));
+        bar = bar.push(button("✕", "Alt-x", palette.danger, false, Message::CallHangUp));
     }
     Some(column![
         container(bar)
@@ -1508,7 +1511,7 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
     // Scrolled up (or in old history): a way back down besides `G`.
     let scrolled_up = !open.at_latest || open.bottom + 1 < open.msgs.len() || open.shift >= 1.0;
     let messages: Element<_> = if scrolled_up {
-        stack![messages, to_latest_button()].into()
+        stack![messages, to_latest_button(app.focus)].into()
     } else {
         messages
     };
@@ -1534,7 +1537,10 @@ fn chat_pane(app: &App) -> Element<'_, Message> {
 
 fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Message>> {
     let profile = app.profile_visible();
-    let panel: Element<'a, Message> = if profile {
+    let media = app.shared_panel();
+    let panel: Element<'a, Message> = if let Some(panel) = media {
+        shared::panel_view(app, panel)
+    } else if profile {
         keyed_column([(open.id, profile_panel(app, open))]).height(Length::Fill).into()
     } else {
         let picker = app.emoji.as_ref()?;
@@ -1567,7 +1573,8 @@ fn chat_sidebar<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
         let focused = app.emoji.as_ref().is_some_and(|picker| picker.focused);
         tabs = tabs.push(tab("Emoji", "Alt-e", !profile, focused, Message::ShowEmoji));
     }
-    tabs = tabs.push(tab("Profile", "Alt-i", profile, app.profile_row.is_some(), Message::ShowProfile));
+    tabs = tabs.push(tab("Profile", "Alt-i", profile && media.is_none(), app.profile_row.is_some(), Message::ShowProfile));
+    tabs = tabs.push(tab("Media", "Alt-o", media.is_some(), media.is_some_and(|panel| panel.focused), Message::ShowShared));
     let width = (emoji_width(app.size, app.side_viewer()) - 1.0).max(0.0);
     Some(container(column![tabs, rule::horizontal(1), panel])
         .width(width)
@@ -1634,14 +1641,22 @@ pub fn profile_fields(app: &App) -> Vec<(&'static str, Result<String, &'static s
     let Some(chat) = app.chats.get(&open.id) else { return Vec::new() };
     let user = app.chat_user(open.id);
     let title = user.map(|user| user.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&chat.title);
-    let mut fields = vec![("Name", Ok(title.to_owned()))];
+    let me = user.filter(|_| app.is_me(open.id));
+    let mut fields = match me {
+        // Empty ones too: they are there to be filled in.
+        Some(user) => vec![("First name", Ok(user.first_name.clone())), ("Last name", Ok(user.last_name.clone()))],
+        None => vec![("Name", Ok(title.to_owned()))],
+    };
     if let Some(username) = app.chat_username(open.id) {
         fields.push(("Username", Ok(format!("@{username}"))));
     }
     if let Some(phone) = user.map(|user| &user.phone).filter(|phone| !phone.is_empty()) {
         fields.push(("Phone", Ok(format!("+{}", phone.trim_start_matches('+')))));
     }
-    if let Some(user) = user {
+    if let Some(stars) = app.stars.filter(|_| me.is_some()) {
+        fields.push(("Stars", Ok(fmt_count(stars))));
+    }
+    if let Some(user) = user.filter(|_| me.is_none()) {
         if user.deleted {
             fields.push(("Status", Ok("Deleted account".into())));
         } else if user.bot {
@@ -1670,7 +1685,7 @@ pub fn profile_fields(app: &App) -> Vec<(&'static str, Result<String, &'static s
     let profile = app.profile.as_ref();
     match profile.and_then(|profile| profile.details.as_ref()) {
         Some(Ok(details)) => {
-            if !details.description.trim().is_empty() {
+            if me.is_some() || !details.description.trim().is_empty() {
                 fields.push(("About", Ok(details.description.clone())));
             }
             if let Some(hours) = &details.hours
@@ -1750,10 +1765,12 @@ fn profile_panel<'a>(app: &'a App, open: &'a OpenChat) -> Element<'a, Message> {
                         let tip = container(text(value).size(14)).padding([6, 8]).style(container::bordered_box);
                         tooltip(profile_value(label, "••• ••• ••••"), tip, tooltip::Position::FollowCursor).into()
                     }
+                    _ if value.is_empty() => profile_value(label, "Not set"),
                     _ => profile_value(label, &value),
                 };
                 let row = ProfileRow::Field(label);
-                profile_item(app, row, content, Message::SelectProfileRow(row))
+                let press = if app.own_row_editable(row) { Message::EditProfileRow(row) } else { Message::SelectProfileRow(row) };
+                profile_item(app, row, content, press)
             }
         };
         body = body.push(field);
@@ -1826,9 +1843,15 @@ fn starts_run(msgs: &[Msg], i: usize) -> bool {
 }
 
 /// Round ↓ in the corner of the message list.
-fn to_latest_button<'a>() -> Element<'a, Message> {
+fn to_latest_button<'a>(focus: Focus) -> Element<'a, Message> {
+    // `G` goes down the list that has the focus.
+    let key = match focus {
+        Focus::Messages => "G",
+        Focus::Chats => "lG",
+        Focus::Folders => "llG",
+    };
     let button = mouse_area(
-        container(text("↓").size(20))
+        container(column![text("↓").size(17).line_height(1.0), key_label(key)].align_x(Alignment::Center))
             .width(TO_LATEST)
             .height(TO_LATEST)
             .align_x(Alignment::Center)
@@ -1860,8 +1883,14 @@ fn emoji_panel<'a>(app: &'a App, picker: &'a Picker) -> Element<'a, Message> {
     let focused = picker.focused;
     let tabs = Row::with_children(emoji::TABS.iter().enumerate().map(|(i, (icon, _))| {
         let active = i == picker.tab && picker.query.is_empty();
+        let icon = text(*icon).size(17).font(EMOJI);
+        let tab: Element<_> = if focused && !picker.searching && let Some(digit) = b"1234567890".get(i) {
+            row![icon, text(char::from(*digit)).size(9).style(primary_text)].align_y(Alignment::End).into()
+        } else {
+            icon.into()
+        };
         mouse_area(
-            container(text(*icon).size(17).font(EMOJI))
+            container(tab)
                 .width(cell_width * emoji::COLS as f32 / emoji::TABS.len() as f32)
                 .height(EMOJI_TABS_H - 4.0)
                 .align_x(Alignment::Center)
@@ -2040,6 +2069,38 @@ fn video_file_label(app: &App, file: FileRef) -> Option<String> {
     }
 }
 
+/// Behind words written on a picture.
+fn pill_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba8(0, 0, 0, 0.6).into()),
+        text_color: Some(Color::WHITE),
+        border: iced::border::rounded(10),
+        ..Default::default()
+    }
+}
+
+/// Media sold for Stars: its blurred preview and the price.
+fn locked_cell<'a>(media: &'a Media, size: Size, radius: f32) -> Element<'a, Message> {
+    let Media::Locked { duration, mini, stars, .. } = media else {
+        return placeholder(size, "", 14.0, radius);
+    };
+    let picture: Element<_> = match mini {
+        Some(handle) => image(handle.clone())
+            .width(size.width)
+            .height(size.height)
+            .content_fit(ContentFit::Cover)
+            .border_radius(radius)
+            .into(),
+        None => placeholder(size, "", 14.0, radius),
+    };
+    let mut words = column![text(format!("★ {}", tg::stars::fmt_stars(*stars))).size(14)].align_x(Alignment::Center);
+    if *duration > 0 {
+        words = words.push(text(format!("▶ {}", fmt_duration(*duration))).size(12));
+    }
+    let label = container(words).padding([4, 12]).style(pill_style);
+    stack![picture, container(label).center_x(size.width).center_y(size.height)].into()
+}
+
 /// Thumbnail, blurred mini-thumbnail or empty box, with playback and file details.
 fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> Element<'a, Message> {
     let Media::Video { video, thumb, mini, duration, listened, .. } = media else {
@@ -2062,12 +2123,7 @@ fn video_cell<'a>(app: &'a App, media: &'a Media, size: Size, radius: f32) -> El
     }
     let label = container(details)
         .padding([2, 8])
-        .style(|_: &Theme| container::Style {
-            background: Some(Color::from_rgba8(0, 0, 0, 0.6).into()),
-            text_color: Some(Color::WHITE),
-            border: iced::border::rounded(10),
-            ..Default::default()
-        });
+        .style(pill_style);
     stack![
         picture,
         container(label)
@@ -2356,6 +2412,7 @@ fn media_cell<'a>(
         Media::Audio { file, duration, .. } => audio_view(app, (msg_id, item), *file, media, *duration, size.width),
         Media::Document { file, size: bytes, name } => document_view(app, *file, *bytes, name, size.width),
         Media::Video { .. } => video_cell(app, media, size, radius),
+        Media::Locked { .. } => locked_cell(media, size, radius),
         _ => match media.inline_file().and_then(|file| app.media.get(file)) {
             Some(Loaded::Image(handle)) => image(handle.clone())
                 .width(size.width)
@@ -2384,7 +2441,7 @@ fn media_cell<'a>(
             },
         },
     };
-    mouse_area(cell)
+    mouse_area(covered(app, cell, &Target::Media { msg_id, item }))
         .on_press(Message::ClickMedia { msg_id, item })
         .interaction(Interaction::Pointer)
         .into()
@@ -2467,9 +2524,6 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
         1 => keys.push(("gx", "link")),
         _ => keys.push(("Ngx", "link #N")),
     }
-    if !inline_bot_rows(m).is_empty() {
-        keys.push(("NgB", "bot button #N"));
-    }
     if !app.message_timecodes(m).is_empty() {
         keys.push(("t/T", "play from time"));
     }
@@ -2501,6 +2555,7 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
     match m.media.first() {
         Some(Media::Voice { .. } | Media::Audio { .. } | Media::Video { round: true, .. }) => keys.push(("Enter", "play")),
         Some(media) if media.viewable() => keys.push(("Enter", "open")),
+        Some(Media::Locked { .. }) => keys.push(("Enter", "buy")),
         Some(Media::Document { .. }) if m.media.iter().any(|x| app.unsaved(x).is_some()) => keys.push(("Enter", "download")),
         _ => {}
     }
@@ -2615,7 +2670,11 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
 
     let buttons = inline_bot_rows(m);
     if !buttons.is_empty() {
-        let keyboard = bot_button_rows(buttons, |index| Message::InlineBotButton { chat_id: m.chat_id, id: m.id, index });
+        let keyboard = bot_button_rows(
+            buttons,
+            |index| code_label(app, &Target::Inline { msg_id: m.id, index }),
+            |index| Message::InlineBotButton { chat_id: m.chat_id, id: m.id, index },
+        );
         body = body.push(keyboard);
     }
     if !m.reactions.is_empty() {
@@ -2629,7 +2688,7 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
         };
         body = body.push(
             mouse_area(
-                container(text(label).size(13).style(primary_text))
+                container(row![text(label).size(13).style(primary_text)].push(code_label(app, &Target::Comments(m.id))).spacing(6).align_y(Alignment::End))
                     .height(COMMENTS_H - 2.0)
                     .align_y(Alignment::Center),
             )
@@ -2738,6 +2797,9 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
             let mark = if option.pending { "…".to_owned() } else { (i + 1).to_string() };
             let mark_color = if picked { palette.primary } else { muted(theme) };
             line = line.push(container(text(mark).size(TEXT).color(mark_color)).width(POLL_MARK_W)).push(body);
+            if poll_pickable(poll) {
+                line = line.push(code_label(app, &Target::PollOption { msg_id, index: i })).align_y(Alignment::End);
+            }
         }
         let mut entry = column![container(line).padding([POLL_OPTION_PAD, 0.0])];
         if results {
@@ -2760,7 +2822,7 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
                     .padding(iced::Padding { left: POLL_MARK_W, right: POLL_PERCENT_W, ..Default::default() }),
             );
         }
-        let entry: Element<_> = if results || !poll.open() {
+        let entry: Element<_> = if !poll_pickable(poll) {
             entry.into()
         } else {
             let highlight = picked;
@@ -2780,6 +2842,7 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
         let label = text("Vote").size(14).style(move |t: &Theme| text::Style {
             color: Some(if ready { t.palette().primary } else { t.palette().text.scale_alpha(0.4) }),
         });
+        let label = row![label].push(code_label(app, &Target::PollVote(msg_id))).spacing(8).align_y(Alignment::End);
         let button = container(label)
             .height(POLL_BUTTON_H)
             .padding([0.0, 14.0])
@@ -2806,13 +2869,14 @@ fn poll_view<'a>(app: &'a App, msg_id: i64, poll: &'a tg::Poll) -> Element<'a, M
         n => format!("{} votes", fmt_count(n)),
     };
     // A public poll names its last voters, and the count shows them all.
-    let public = !poll.anonymous && results && poll.total_voters > 0;
+    let public = poll_names_voters(poll);
     let all_shown = poll.options.iter().any(|o| o.who.is_some());
     if public && !all_shown && !poll.recent_voters.is_empty() {
         let names: Vec<&str> = poll.recent_voters.iter().map(|&s| app.sender_name(s)).collect();
         votes = format!("{votes} · {}", names.join(", "));
     }
-    let footer = container(text(votes).size(12).wrapping(Wrapping::None).style(muted_text))
+    let votes = text(votes).size(12).wrapping(Wrapping::None).style(muted_text);
+    let footer = container(row![votes].push(code_label(app, &Target::PollWho(msg_id))).spacing(6).align_y(Alignment::End))
         .height(POLL_META_H)
         .align_y(Alignment::Center)
         .clip(true);
@@ -2901,7 +2965,7 @@ fn preview_card<'a>(app: &'a App, preview: &'a Preview, width: f32) -> Element<'
 fn reactions_row<'a>(app: &'a App, m: &'a Msg) -> Element<'a, Message> {
     let chips = m.reactions.iter().map(|r| {
         let chosen = r.chosen;
-        mouse_area(
+        let chip =
             container(
                 row![reaction_emoji(app, &r.kind), text(fmt_count(r.count)).size(12)]
                     .spacing(4)
@@ -2922,8 +2986,8 @@ fn reactions_row<'a>(app: &'a App, m: &'a Msg) -> Element<'a, Message> {
                     border: iced::border::rounded(11.0).color(border).width(1.0),
                     ..Default::default()
                 }
-            }),
-        )
+            });
+        mouse_area(covered(app, chip, &Target::Reaction { msg_id: m.id, kind: r.kind.clone() }))
         .on_press(Message::ToggleReaction { msg_id: m.id, kind: r.kind.clone() })
         .interaction(Interaction::Pointer)
         .into()
@@ -3291,14 +3355,13 @@ fn sticker_suggestions<'a>(app: &'a App, suggestions: &'a StickerSuggestions) ->
             None => text(emoji).size(23).font(EMOJI).style(muted_text).into(),
         };
         let selected = suggestions.selected == Some(i);
-        Some(mouse_area(
-            container(preview)
-                .width(STICKER_SUGGESTION_CELL)
-                .height(STICKER_SUGGESTION_CELL)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |t: &Theme| selection_style(t, selected, true)),
-        )
+        let cell = container(preview)
+            .width(STICKER_SUGGESTION_CELL)
+            .height(STICKER_SUGGESTION_CELL)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |t: &Theme| selection_style(t, selected, true));
+        Some(mouse_area(covered(app, cell, &Target::Sticker { request: suggestions.request, file: file.id }))
         .on_press(Message::SendSuggestedSticker { request: suggestions.request, file: file.id })
         .interaction(Interaction::Pointer)
         .into())
@@ -3323,37 +3386,58 @@ fn bot_rows_height(rows: usize) -> f32 {
     rows as f32 * BOT_ROW_H + rows.saturating_sub(1) as f32 * BOT_ROW_GAP
 }
 
-fn bot_button<'a>(label: &str, action: Option<Message>) -> Element<'a, Message> {
-    bot_button_content(container(emoji_text(label).size(13).wrapping(Wrapping::None)).clip(true), action).into()
+fn bot_button<'a>(label: &str, key: Option<Element<'a, Message>>, action: Option<Message>) -> Element<'a, Message> {
+    bot_button_content(emoji_text(label).size(13).wrapping(Wrapping::None), key, action)
 }
 
-fn bot_button_content<'a>(content: impl Into<Element<'a, Message>>, action: Option<Message>) -> button::Button<'a, Message> {
-    button(container(content).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center))
+/// The key goes to the bottom right corner, out of the way of the words.
+fn bot_button_content<'a>(
+    content: impl Into<Element<'a, Message>>,
+    key: Option<Element<'a, Message>>,
+    action: Option<Message>,
+) -> Element<'a, Message> {
+    let content = container(content).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center).clip(true);
+    // On a dark patch: the button's own color is too close to the key's.
+    let key = key.map(|key| container(container(key).style(shared::key_pill)).padding(iced::Padding { bottom: 3.0, ..Default::default() }).into());
+    button(cornered(content, key))
         .width(Length::Fill)
         .height(BOT_ROW_H)
-        .padding([0, 8])
+        .padding(iced::Padding { left: 8.0, right: 3.0, ..Default::default() })
         .style(button::secondary)
         .on_press_maybe(action)
+        .into()
 }
 
-fn bot_button_rows<'a>(rows: &[Vec<tg::BotButton>], press: impl Fn(usize) -> Message) -> Column<'a, Message> {
+fn bot_button_rows<'a>(
+    rows: &[Vec<tg::BotButton>],
+    key: impl Fn(usize) -> Option<Element<'a, Message>>,
+    press: impl Fn(usize) -> Message,
+) -> Column<'a, Message> {
     let mut index = 0;
     Column::with_children(rows.iter().map(|buttons| {
         Row::with_children(buttons.iter().map(|item| {
             let action = (!matches!(item.action, tg::BotAction::Unsupported)).then(|| press(index));
+            let button = bot_button(&item.label, key(index), action);
             index += 1;
-            bot_button(&format!("{index}  {}", item.label), action)
+            button
         })).spacing(BOT_ROW_GAP).into()
     })).spacing(BOT_ROW_GAP).width(Length::Fill)
 }
 
 fn bot_panel_rows(app: &App, open: &OpenChat) -> usize {
+    // Grown while a code is being typed: as many as can be.
+    let most = if app.panel_grown() { (app.size.height * 0.4 / (BOT_ROW_H + BOT_ROW_GAP)) as usize } else { 0 };
+    bot_panel_all_rows(app, open).min(most.max(BOT_VISIBLE_ROWS))
+}
+
+/// With those that are seen only by scrolling.
+fn bot_panel_all_rows(app: &App, open: &OpenChat) -> usize {
     if let Some(search) = &open.inline_search {
-        search.page.as_ref().map_or(1, |page| page.results.len().clamp(1, BOT_VISIBLE_ROWS))
+        search.page.as_ref().map_or(1, |page| page.results.len().max(1))
     } else if open.bot_menu_open {
-        open.bot_commands.len().clamp(1, BOT_VISIBLE_ROWS)
+        open.bot_commands().len()
     } else if let Some((_, keyboard)) = app.bot_keyboard().filter(|_| app.shows_bot_keyboard()) {
-        keyboard.rows.len().min(BOT_VISIBLE_ROWS)
+        keyboard.rows.len()
     } else {
         0
     }
@@ -3363,7 +3447,9 @@ pub fn bot_controls_height(app: &App) -> f32 {
     let Some(open) = &app.open else {
         return 0.0;
     };
-    if open.inline_search.is_none() && app.open_bot().is_none() && app.bot_keyboard().is_none() {
+    let bot = app.open_bot().is_some()
+        && (app.shows_bot_start() || !open.bot_commands().is_empty() || app.chat_app().is_some());
+    if open.inline_search.is_none() && !bot && app.bot_keyboard().is_none() {
         return 0.0;
     }
     let rows = bot_panel_rows(app, open);
@@ -3383,21 +3469,26 @@ fn bot_controls<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
     let mut controls = row![].spacing(BOT_ROW_GAP);
     if let Some(search) = &open.inline_search {
         if search.page.as_ref().is_some_and(|page| !page.next_offset.is_empty()) {
-            controls = controls.push(bot_button("Next results", (!search.busy).then_some(Message::InlineNext)));
+            controls = controls.push(bot_button("Next results", Some(key_label("gn")), (!search.busy).then_some(Message::InlineNext)));
         }
-        controls = controls.push(bot_button("Close inline results", Some(Message::CloseInline)));
+        controls = controls.push(bot_button("Close inline results", Some(key_label("gq")), Some(Message::CloseInline)));
     } else {
         if app.open_bot().is_some() {
             if app.shows_bot_start() {
                 let action = (!open.bot_starting).then_some(Message::StartBot);
-                controls = controls.push(bot_button(if open.bot_starting { "Starting…" } else { "Start bot" }, action));
+                controls = controls.push(bot_button(if open.bot_starting { "Starting…" } else { "Start bot" }, Some(key_label("gs")), action));
             }
-            let label = if open.bot_menu_open { "Hide commands" } else { "Bot commands" };
-            controls = controls.push(bot_button(label, Some(Message::ToggleBotMenu)));
+            if !open.bot_commands().is_empty() {
+                let label = if open.bot_menu_open { "Hide commands" } else { "Bot commands" };
+                controls = controls.push(bot_button(label, Some(key_label("g/")), Some(Message::ToggleBotMenu)));
+            }
+            if app.chat_app().is_some() {
+                controls = controls.push(bot_button("Open app", Some(key_label("gA")), Some(Message::OpenChatApp)));
+            }
         }
         if keyboard.is_some() {
-            let label = if app.shows_bot_keyboard() { "Hide bot keyboard" } else { "Show bot keyboard" };
-            controls = controls.push(bot_button(label, Some(Message::ToggleBotKeyboard)));
+            let label = if app.shows_bot_keyboard() { "Hide keyboard" } else { "Show keyboard" };
+            controls = controls.push(bot_button(label, Some(key_label("gK")), Some(Message::ToggleBotKeyboard)));
         }
     }
     let mut body = column![controls].spacing(BOT_ROW_GAP);
@@ -3411,32 +3502,35 @@ fn bot_controls<'a>(app: &'a App, open: &'a OpenChat) -> Option<Element<'a, Mess
                         Loaded::Image(handle) => Some(image(handle.clone()).width(24).height(24)),
                         _ => None,
                     });
-                    let label = format!("{}  {}", index + 1, item.label);
                     let mut line = row![].spacing(8).align_y(Alignment::Center);
                     if let Some(preview) = preview {
                         line = line.push(preview);
                     }
-                    line = line.push(emoji_text(&label).size(13).wrapping(Wrapping::None));
+                    line = line.push(emoji_text(&item.label).size(13).wrapping(Wrapping::None));
                     let action = (!search.busy).then_some(Message::SendInlineResult { query_id: page.query_id, index });
-                    bot_button_content(container(line).clip(true), action).into()
+                    bot_button_content(line, code_label(app, &Target::Found { query_id: page.query_id, index }), action)
                 })).spacing(BOT_ROW_GAP),
                 None => bot_panel_note("Loading inline results…"),
             }
         } else if open.bot_menu_open {
-            if open.bot_commands.is_empty() {
-                bot_panel_note("Loading commands…")
-            } else {
-                Column::with_children(open.bot_commands.iter().map(|command| {
-                    let cmd = format!("/{}", command.command);
-                    bot_button(&format!("{cmd}  {}", command.description), Some(Message::SendBotCommand(open.id, cmd)))
-                })).spacing(BOT_ROW_GAP)
-            }
+            Column::with_children(open.bot_commands().iter().enumerate().map(|(index, command)| {
+                let cmd = format!("/{}", command.command);
+                bot_button(&format!("{cmd}  {}", command.description), code_label(app, &Target::Command(index)), Some(Message::SendBotCommand(open.id, cmd)))
+            })).spacing(BOT_ROW_GAP)
         } else {
             let (id, keyboard) = keyboard?;
-            bot_button_rows(&keyboard.rows, |index| Message::ReplyBotButton { chat_id: open.id, id, index })
+            bot_button_rows(
+                &keyboard.rows,
+                |index| code_label(app, &Target::Reply { id, index }),
+                |index| Message::ReplyBotButton { chat_id: open.id, id, index },
+            )
         };
         let page = open.inline_search.as_ref().and_then(|search| search.page.as_ref());
-        let panel = scrollable(content).height(bot_rows_height(rows)).width(Length::Fill);
+        let panel = scrollable(content)
+            .id(codes::PANEL_ID)
+            // Beside the buttons, not over the keys in their corners.
+            .direction(Direction::Vertical(Scrollbar::new().width(4).scroller_width(4).spacing(4)))
+            .height(bot_rows_height(rows)).width(Length::Fill);
         body = body.push(keyed_column([(page.map(|page| page.query_id), panel.into())]));
     }
     Some(container(body).padding([BOT_ROW_GAP, MSG_PAD_X]).width(Length::Fill).into())
@@ -3463,7 +3557,13 @@ fn compose(app: &App) -> Element<'_, Message> {
         } else {
             &[("i", "write a message"), ("q", "record voice"), ("ga", "attach file")]
         };
-        keys_text(app, hint).size(TEXT).into()
+        let price = app.open.as_ref().map_or(0, |open| open.extras.message_price);
+        if price > 0 && app.forward.is_none() {
+            let words = format!("{} a message", tg::stars::fmt_stars(price));
+            with_keys(app, words, muted(&app.theme), hint).size(TEXT).into()
+        } else {
+            keys_text(app, hint).size(TEXT).into()
+        }
     } else {
         // Longer than the box: scrolled to the cursor by the app.
         let tint = app.theme.palette().primary.scale_alpha(SELECTION_ALPHA);
@@ -3522,7 +3622,7 @@ fn compose_style(t: &Theme, editing: bool, writable: bool) -> container::Style {
 fn auth_screen(app: &App) -> Element<'_, Message> {
     let (title, hint, mask) = match &app.auth {
         Auth::Starting => ("Connecting…", String::new(), false),
-        Auth::Phone => ("Phone number", "International format, e.g. +79991234567".into(), false),
+        Auth::Phone => ("Phone number", "International format: + and the country code first".into(), false),
         Auth::Code => ("Login code", "Sent to your Telegram app or via SMS".into(), false),
         Auth::Password { hint } => (
             "Two-step verification password",
@@ -3696,9 +3796,12 @@ fn status_line(app: &App) -> Element<'_, Message> {
     let mode = app.mode;
     let visual = app.visual.is_some() && mode == Mode::Normal;
     let in_text = matches!(mode, Mode::Text | Mode::Read);
+    let cmdline = matches!(mode, Mode::Command | Mode::Search);
     let label = match app.text_pending.selection(app.text_input()) {
         _ if app.profile_gallery.is_some() => "PHOTOS",
+        _ if app.hinting().is_some() => "BUTTON",
         _ if app.profile_row.is_some() => "PROFILE",
+        _ if !cmdline && app.shared_focused() => "MEDIA",
         Some((_, _, lines)) if in_text => if lines { "V-LINE" } else { "VISUAL" },
         _ if visual => "VISUAL",
         _ => mode.label(),
@@ -3733,6 +3836,20 @@ fn status_line(app: &App) -> Element<'_, Message> {
             }
             Some(keys)
         }
+        _ if app.hinting().is_some() => {
+            let mut keys = vec![("letters on a button", "press it")];
+            if app.open.as_ref().is_some_and(|open| bot_panel_all_rows(app, open) > BOT_VISIBLE_ROWS) {
+                keys.push(("↑/↓", "more of the bot's buttons"));
+            }
+            keys.push(("Esc", "cancel"));
+            Some(keys)
+        }
+        _ if app.shared_focused() => {
+            Some(vec![("h/j/k/l", "move"), ("Tab", "kind"), ("Enter", "open"), ("gf", "in chat"), ("y", "copy"), ("Esc", "back")])
+        }
+        _ if let Some(row) = app.profile_row && app.own_row_editable(row) => {
+            Some(vec![("j/k", "move"), ("c", "change"), ("y", "copy"), ("o", "photos"), ("Esc", "back")])
+        }
         _ if app.profile_row.is_some() => Some(vec![("j/k", "move"), ("Enter", "open/copy"), ("y", "copy"), ("o", "photos"), ("Esc", "back")]),
         _ if !app.viewer_keys() => None,
         Some(Media::Video { .. }) => {
@@ -3766,6 +3883,15 @@ fn status_line(app: &App) -> Element<'_, Message> {
                     (format!("Delete {what}?"), &[("y", "for everyone"), ("m", "only for me"), ("n/Esc", "cancel")])
                 }
                 Some(Confirm::BotAlert(message)) => (message.clone(), &[("Enter/Esc", "dismiss")]),
+                Some(Confirm::Pay { bill, balance }) => {
+                    (crate::app::with_balance(bill.question(), *balance), &[("y", "pay"), ("n/Esc", "don't")])
+                }
+                Some(Confirm::PaidMessages(unpaid)) => {
+                    (unpaid.question(), &[("y", "pay"), ("a", "always here"), ("n/Esc", "don't send")])
+                }
+                Some(Confirm::OpenApp { title, bot, .. }) => {
+                    (format!("Open the Mini App {title}? {bot} will know who you are."), &[("y/Enter", "open"), ("n/Esc", "cancel")])
+                }
                 Some(Confirm::Leave { title, .. }) => (format!("Leave {title}?"), &[("y/Enter", "leave"), ("n/Esc", "stay")]),
                 _ => ("Quit vimgram?".to_owned(), &[("y/Enter", "quit"), ("n/Esc", "stay")]),
             };
@@ -3830,7 +3956,11 @@ fn status_line(app: &App) -> Element<'_, Message> {
         line = line.push(text(playback).size(13).style(primary_text));
     }
     line = line
-        .push(text(if in_text { app.text_pending.display() } else { app.pending.display() }).size(13))
+        .push(text(match app.hinting() {
+            Some(typed) => format!(";{typed}"),
+            None if in_text => app.text_pending.display(),
+            None => app.pending.display(),
+        }).size(13))
         .push(text(position).size(13));
 
     container(line)

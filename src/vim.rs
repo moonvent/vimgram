@@ -49,7 +49,7 @@ pub enum NKey {
 }
 
 /// Punctuation with a Normal-mode meaning.
-const COMMAND_CHARS: &[char] = &[':', '/', '[', ']', '=', '+', '-'];
+const COMMAND_CHARS: &[char] = &[':', ';', '/', '[', ']', '=', '+', '-'];
 
 pub fn normalize(key: &Key, physical: Physical, mods: Modifiers) -> Option<NKey> {
     if let Key::Named(named) = key {
@@ -82,7 +82,11 @@ pub fn normalize(key: &Key, physical: Physical, mods: Modifiers) -> Option<NKey>
         };
     }
     if mods.alt() {
-        return latin.map(|c| NKey::Alt(c.to_ascii_lowercase()));
+        // Not a letter: by its place on a US keyboard, as below.
+        return match physical {
+            Physical::Code(Code::Semicolon) if !latin.is_some_and(|c| c.is_ascii()) => Some(NKey::Alt(';')),
+            _ => latin.map(|c| NKey::Alt(c.to_ascii_lowercase())),
+        };
     }
 
     match latin {
@@ -91,6 +95,7 @@ pub fn normalize(key: &Key, physical: Physical, mods: Modifiers) -> Option<NKey>
         // the physical key position of a US layout.
         _ => match (physical, mods.shift()) {
             (Physical::Code(Code::Semicolon), true) => Some(NKey::Char(':')),
+            (Physical::Code(Code::Semicolon), false) => Some(NKey::Char(';')),
             (Physical::Code(Code::Slash), false) => Some(NKey::Char('/')),
             (Physical::Code(Code::BracketLeft), false) => Some(NKey::Char('[')),
             (Physical::Code(Code::BracketRight), false) => Some(NKey::Char(']')),
@@ -190,6 +195,18 @@ pub enum Action {
     /// Emoji panel (`ge`).
     Emoji,
     Profile,
+    /// Photos, files, links… of the chat (`gm`).
+    Shared,
+    /// The bot's Mini App (`gA`).
+    App,
+    /// What the buttons of a bot do: `gs`, `g/`, `gK`, `gn` and `gq`.
+    BotStart,
+    BotCommands,
+    BotKeyboard,
+    InlineNext,
+    InlineClose,
+    /// End the voice message or music that plays (`gS`).
+    StopPlaying,
     /// Back to the voice message playing in another chat (`gv`).
     JumpPlaying,
     /// Call the other person in the open private chat.
@@ -244,10 +261,18 @@ impl Pending {
             (Some('g'), NKey::Char('B')) => Some(Action::BotButton(count - 1)),
             (Some('g'), NKey::Char('e')) => Some(Action::Emoji),
             (Some('g'), NKey::Char('i')) => Some(Action::Profile),
+            (Some('g'), NKey::Char('m')) => Some(Action::Shared),
+            (Some('g'), NKey::Char('A')) => Some(Action::App),
             (Some('g'), NKey::Char(key @ ('o' | 'O'))) => Some(Action::Document {
                 index: count - 1,
                 action: if key == 'o' { crate::document::Action::Open } else { crate::document::Action::Reveal },
             }),
+            (Some('g'), NKey::Char('s')) => Some(Action::BotStart),
+            (Some('g'), NKey::Char('/')) => Some(Action::BotCommands),
+            (Some('g'), NKey::Char('K')) => Some(Action::BotKeyboard),
+            (Some('g'), NKey::Char('n')) => Some(Action::InlineNext),
+            (Some('g'), NKey::Char('q')) => Some(Action::InlineClose),
+            (Some('g'), NKey::Char('S')) => Some(Action::StopPlaying),
             (Some('g'), NKey::Char('v')) => Some(Action::JumpPlaying),
             (Some('g'), NKey::Char('C')) => Some(Action::Call),
             (Some('g'), NKey::Char('u')) => Some(Action::FirstUnread { channel: false }),
@@ -310,6 +335,11 @@ impl Pending {
             (None, NKey::Esc) => Some(Action::Cancel),
             _ => None,
         }
+    }
+
+    /// The first of two keys is typed.
+    pub fn prefixed(&self) -> bool {
+        self.prefix.is_some()
     }
 
     /// Keys typed so far, shown in the status line like Vim's `showcmd`.
@@ -1190,6 +1220,8 @@ mod tests {
         assert_eq!(feed("vjvf"), vec![Action::Mark, Action::Down(1), Action::Mark, Action::Forward]);
         assert_eq!(feed("gx3gx12gx"), vec![Action::OpenLink(1), Action::OpenLink(3), Action::OpenLink(12)]);
         assert_eq!(feed("gB3gB"), vec![Action::BotButton(0), Action::BotButton(2)]);
+        assert_eq!(feed("gsg/gK"), vec![Action::BotStart, Action::BotCommands, Action::BotKeyboard]);
+        assert_eq!(feed("gngqgS"), vec![Action::InlineNext, Action::InlineClose, Action::StopPlaying]);
         let mut p = Pending::default();
         assert_eq!(p.feed(NKey::Ctrl('h')), Some(Action::FocusChats));
         assert_eq!(p.feed(NKey::Ctrl('l')), Some(Action::FocusMessages));
@@ -1388,6 +1420,9 @@ mod tests {
         assert_eq!(normalize(&key("П"), Physical::Code(Code::KeyG), Modifiers::SHIFT), Some(NKey::Char('G')));
         assert_eq!(normalize(&key("."), Physical::Code(Code::Slash), none), Some(NKey::Char('/')));
         assert_eq!(normalize(&key("Ж"), Physical::Code(Code::Semicolon), Modifiers::SHIFT), Some(NKey::Char(':')));
+        assert_eq!(normalize(&key("ж"), Physical::Code(Code::Semicolon), none), Some(NKey::Char(';')));
+        assert_eq!(normalize(&key("ж"), Physical::Code(Code::Semicolon), Modifiers::ALT), Some(NKey::Alt(';')));
+        assert_eq!(normalize(&key(";"), Physical::Code(Code::Semicolon), Modifiers::ALT), Some(NKey::Alt(';')));
         assert_eq!(normalize(&key("х"), Physical::Code(Code::BracketLeft), none), Some(NKey::Char('[')));
         assert_eq!(normalize(&key("2"), Physical::Code(Code::Digit2), Modifiers::ALT), Some(NKey::Alt('2')));
         assert_eq!(normalize(&key("["), Physical::Code(Code::BracketLeft), Modifiers::CTRL), Some(NKey::Esc));

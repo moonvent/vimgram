@@ -23,6 +23,11 @@ use crate::archive::Record;
 use crate::config::{self, Config};
 use crate::voice::Recording;
 
+pub mod account;
+pub mod apps;
+pub mod shared;
+pub mod stars;
+
 static CLIENT: OnceLock<i32> = OnceLock::new();
 
 pub fn client() -> i32 {
@@ -759,6 +764,8 @@ pub struct SendOptions {
     pub at: Option<i32>,
     /// A comment in this thread (`Thread::root`); 0: none.
     pub thread: i64,
+    /// Stars the user agreed to pay for each message.
+    pub stars: i64,
 }
 
 impl SendOptions {
@@ -779,8 +786,14 @@ impl SendOptions {
     }
 
     fn options(self) -> Option<types::MessageSendOptions> {
-        (self.silent || self.at.is_some()).then(|| types::MessageSendOptions {
+        self.options_for(1)
+    }
+
+    /// For `count` messages sent by one request: Telegram wants the price of all.
+    fn options_for(self, count: usize) -> Option<types::MessageSendOptions> {
+        (self.silent || self.at.is_some() || self.stars > 0).then(|| types::MessageSendOptions {
             disable_notification: self.silent,
+            paid_message_star_count: self.stars * count as i64,
             scheduling_state: self.at.map(|send_date| {
                 enums::MessageSchedulingState::SendAtDate(types::MessageSchedulingStateSendAtDate {
                     send_date,
@@ -846,13 +859,17 @@ pub async fn bot_callback(chat_id: i64, message_id: i64, data: String) -> Res<ty
     Ok(answer)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BotAction {
     Callback(String),
     Url(String),
     Copy(String),
     User(i64),
     SendText,
+    /// Opens a Mini App by the address the button has.
+    App(String),
+    /// Pays the invoice it is under.
+    Buy,
     Unsupported,
 }
 
@@ -877,6 +894,8 @@ pub fn inline_buttons(markup: Option<&enums::ReplyMarkup>) -> BotButtons {
                 T::Url(b) => BotAction::Url(b.url.clone()),
                 T::CopyText(b) => BotAction::Copy(b.text.clone()),
                 T::User(b) => BotAction::User(b.user_id),
+                T::WebApp(b) => BotAction::App(b.url.clone()),
+                T::Buy => BotAction::Buy,
                 _ => BotAction::Unsupported,
             },
         }).collect()
@@ -897,8 +916,9 @@ pub fn reply_keyboard(markup: Option<&enums::ReplyMarkup>, thread: i64) -> Optio
     let rows: BotButtons = markup.rows.iter().filter(|row| !row.is_empty()).map(|row| {
         row.iter().map(|button| BotButton {
             label: button.text.clone(),
-            action: match button.r#type {
+            action: match &button.r#type {
                 enums::KeyboardButtonType::Text => BotAction::SendText,
+                enums::KeyboardButtonType::WebApp(b) => BotAction::App(b.url.clone()),
                 _ => BotAction::Unsupported,
             },
         }).collect()
@@ -1230,7 +1250,7 @@ pub async fn send_files(chat_id: i64, paths: Vec<std::path::PathBuf>, caption: S
         .collect();
     if album {
         let enums::Messages::Messages(sent) =
-            functions::send_message_album(chat_id, options.topic(), options.reply_to(), options.options(), contents, client())
+            functions::send_message_album(chat_id, options.topic(), options.reply_to(), options.options_for(contents.len()), contents, client())
                 .await
                 .map_err(err)?;
         sending(options, chat_id, sent.messages.into_iter().flatten().map(|m| m.id));
@@ -1320,26 +1340,17 @@ pub async fn remove_reaction(chat_id: i64, message_id: i64, kind: ReactionKind) 
 pub enum LinkTarget {
     Chat(i64, Option<i64>),
     Bot { chat_id: i64, user_id: i64, parameter: String, autostart: bool },
+    /// A Mini App; `ask` before it opens: it learns who you are.
+    App { source: apps::AppSource, title: String, bot: String, ask: bool },
+    /// An invoice, by name.
+    Invoice(String),
 }
 
-/// Where a Telegram link points: a chat, a message, or a bot to start.
-pub async fn resolve_link(url: String) -> Res<LinkTarget> {
-    if let Ok(enums::InternalLinkType::BotStart(link)) = functions::get_internal_link_type(url.clone(), client()).await {
-        let enums::Chat::Chat(chat) =
-            functions::search_public_chat(link.bot_username, client()).await.map_err(err)?;
-        let enums::ChatType::Private(peer) = chat.r#type else {
-            return Err("The link doesn't point to a bot".into());
-        };
-        let enums::User::User(user) = functions::get_user(peer.user_id, client()).await.map_err(err)?;
-        if !matches!(user.r#type, enums::UserType::Bot(_)) {
-            return Err("The link doesn't point to a bot".into());
-        }
-        return Ok(LinkTarget::Bot {
-            chat_id: chat.id,
-            user_id: peer.user_id,
-            parameter: link.start_parameter,
-            autostart: link.autostart,
-        });
+/// Where a Telegram link opened in chat `from` points: a chat, a message,
+/// a bot to start, a Mini App or an invoice.
+pub async fn resolve_link(url: String, from: i64) -> Res<LinkTarget> {
+    if let Some(target) = apps::link(&url, from).await? {
+        return Ok(target);
     }
     if let Ok(enums::MessageLinkInfo::MessageLinkInfo(info)) = functions::get_message_link_info(url.clone(), client()).await
         && info.chat_id != 0
@@ -1375,8 +1386,9 @@ pub async fn forward(to_chat: i64, from_chat: i64, ids: Vec<i64>, comment: Strin
     if !comment.is_empty() {
         send_text(to_chat, comment, options).await?;
     }
+    let paid = options.options_for(ids.len());
     let enums::Messages::Messages(sent) =
-        functions::forward_messages(to_chat, None, from_chat, ids, options.options(), false, false, client())
+        functions::forward_messages(to_chat, None, from_chat, ids, paid, false, false, client())
             .await
             .map_err(err)?;
     sending(options, to_chat, sent.messages.into_iter().flatten().map(|m| m.id));
@@ -1621,9 +1633,13 @@ pub fn action_label(action: &enums::ChatAction) -> Option<&'static str> {
 #[derive(Debug, Clone)]
 pub struct User {
     pub name: String,
+    pub first_name: String,
+    pub last_name: String,
     pub username: Option<String>,
     pub phone: String,
     pub bot: bool,
+    /// A bot with a Mini App of its own.
+    pub main_app: bool,
     emoji_status: Option<(i64, i32)>,
     pub presence: Presence,
     pub deleted: bool,
@@ -1642,9 +1658,12 @@ impl From<&types::User> for User {
         });
         User {
             name: format!("{} {}", user.first_name, user.last_name).trim().to_owned(),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
             username: primary_username(user.usernames.as_ref()),
             phone: user.phone_number.clone(),
             bot: matches!(user.r#type, enums::UserType::Bot(_)),
+            main_app: matches!(&user.r#type, enums::UserType::Bot(bot) if bot.has_main_web_app),
             emoji_status,
             presence: Presence::of(&user.status),
             deleted: matches!(user.r#type, enums::UserType::Deleted),
@@ -1728,6 +1747,9 @@ pub enum Media {
     /// What Telegram calls a GIF: usually a silent looping MP4.
     Animation {
         file: FileRef,
+        /// Still preview image, for the list of all GIFs.
+        #[serde(default)]
+        thumb: Option<i32>,
     },
     /// A video, or a round video message when `round`.
     Video {
@@ -1771,6 +1793,17 @@ pub enum Media {
         size: i64,
         name: String,
     },
+    /// A photo or video sold for Stars and not bought yet: a blurred preview.
+    Locked {
+        width: u32,
+        height: u32,
+        /// Seconds; 0 for a photo.
+        duration: i32,
+        #[serde(skip)]
+        mini: Option<Handle>,
+        /// Price of the whole message.
+        stars: i64,
+    },
 }
 
 impl Media {
@@ -1778,9 +1811,9 @@ impl Media {
     pub fn inline_file(&self) -> Option<i32> {
         match self {
             Media::Photo { preview, .. } => Some(preview.id),
-            Media::Sticker { file, .. } | Media::Animation { file } => Some(file.id),
+            Media::Sticker { file, .. } | Media::Animation { file, .. } => Some(file.id),
             Media::Video { thumb, .. } => *thumb,
-            Media::Voice { .. } | Media::Audio { .. } | Media::Document { .. } => None,
+            Media::Voice { .. } | Media::Audio { .. } | Media::Document { .. } | Media::Locked { .. } => None,
         }
     }
 
@@ -1799,7 +1832,12 @@ impl Media {
     pub fn files(&self) -> Vec<(i32, i64)> {
         match self {
             Media::Photo { preview, full } => vec![(preview.id, preview.size), (full.id, full.size)],
-            Media::Sticker { file, .. } | Media::Animation { file } => vec![(file.id, file.size)],
+            Media::Sticker { file, .. } => vec![(file.id, file.size)],
+            Media::Animation { file, thumb } => {
+                let mut files = vec![(file.id, file.size)];
+                files.extend(thumb.map(|t| (t, 0)));
+                files
+            }
             Media::Video { video, thumb, .. } => {
                 let mut files = vec![(video.id, video.size)];
                 files.extend(thumb.map(|t| (t, 0)));
@@ -1807,6 +1845,7 @@ impl Media {
             }
             Media::Voice { file, .. } => vec![(*file, 0)],
             Media::Audio { file, size, .. } | Media::Document { file, size, .. } => vec![(*file, *size)],
+            Media::Locked { .. } => Vec::new(),
         }
     }
 
@@ -1818,12 +1857,17 @@ impl Media {
                 preview.id = f(preview.id);
                 full.id = if same { preview.id } else { f(full.id) };
             }
-            Media::Sticker { file, .. } | Media::Animation { file } => file.id = f(file.id),
+            Media::Sticker { file, .. } => file.id = f(file.id),
+            Media::Animation { file, thumb } => {
+                file.id = f(file.id);
+                *thumb = thumb.map(&mut f);
+            }
             Media::Video { video, thumb, .. } => {
                 video.id = f(video.id);
                 *thumb = thumb.map(&mut f);
             }
             Media::Voice { file, .. } | Media::Audio { file, .. } | Media::Document { file, .. } => *file = f(*file),
+            Media::Locked { .. } => {}
         }
     }
 
@@ -1831,8 +1875,9 @@ impl Media {
     pub fn dims(&self) -> Option<(u32, u32)> {
         let file = match self {
             Media::Photo { preview, .. } => preview,
-            Media::Sticker { file, .. } | Media::Animation { file } => file,
+            Media::Sticker { file, .. } | Media::Animation { file, .. } => file,
             Media::Video { video, .. } => video,
+            Media::Locked { width, height, .. } => return Some((*width, *height)),
             Media::Voice { .. } | Media::Audio { .. } | Media::Document { .. } => return None,
         };
         Some((file.width, file.height))
@@ -1874,6 +1919,7 @@ impl Media {
             Media::Voice { duration, .. } => format!("🎤 Voice message {}", fmt_duration(*duration)),
             Media::Audio { .. } => format!("🎵 {}", self.track_name().unwrap_or_default()),
             Media::Document { name, .. } => format!("📄 {name}"),
+            Media::Locked { stars, .. } => format!("🔒 Paid media ({})", stars::fmt_stars(*stars)),
         }
     }
 }
@@ -2254,6 +2300,7 @@ fn shown_formatted<'a>(content: &'a MessageContent, shown: &str) -> Option<&'a t
         MessageContent::MessageVoiceNote(v) => &v.caption,
         MessageContent::MessageAudio(a) => &a.caption,
         MessageContent::MessageDocument(d) => &d.caption,
+        MessageContent::MessagePaidMedia(p) => &p.caption,
         _ => return None,
     };
     (formatted.text == shown).then_some(formatted)
@@ -2467,7 +2514,6 @@ fn message_thread(topic: Option<&enums::MessageTopic>) -> i64 {
 
 impl From<types::Message> for Msg {
     fn from(m: types::Message) -> Self {
-        let media = media(&m.content);
         let text = message_text(&m.content, m.is_outgoing);
         let local_files = content_files(&m.content)
             .into_iter()
@@ -2485,7 +2531,7 @@ impl From<types::Message> for Msg {
             outgoing: m.is_outgoing,
             date: m.date,
             edited: m.edit_date != 0,
-            media: media.into_iter().collect(),
+            media: media(&m.content),
             album: m.media_album_id,
             members: vec![m.id],
             reply_to,
@@ -2501,7 +2547,7 @@ impl From<types::Message> for Msg {
             preview: link_preview(&m.content),
             comments: comments(m.interaction_info.as_ref()),
             thread: message_thread(m.topic_id.as_ref()),
-            bot_buttons: inline_buttons(m.reply_markup.as_ref()),
+            bot_buttons: stars::invoice_buttons(&m.content, inline_buttons(m.reply_markup.as_ref())),
             text,
             versions: Vec::new(),
             poll: poll(&m.content),
@@ -2647,7 +2693,7 @@ const PREVIEW_MIN_SIDE: i32 = 640;
 
 /// `Msg::text`: the caption of rendered media, otherwise the text.
 pub fn message_text(content: &MessageContent, outgoing: bool) -> String {
-    if media(content).is_some() {
+    if !media(content).is_empty() {
         caption(content)
     } else {
         content_text(content, outgoing)
@@ -2657,7 +2703,8 @@ pub fn message_text(content: &MessageContent, outgoing: bool) -> String {
 /// Its text can be edited, so a new one is an edit (a dice's value or a
 /// call's end change otherwise).
 pub fn editable(content: &MessageContent) -> bool {
-    matches!(content, MessageContent::MessageText(_)) || media(content).is_some()
+    matches!(content, MessageContent::MessageText(_))
+        || (!matches!(content, MessageContent::MessageInvoice(_)) && !media(content).is_empty())
 }
 
 fn caption(content: &MessageContent) -> String {
@@ -2668,6 +2715,8 @@ fn caption(content: &MessageContent) -> String {
         MessageContent::MessageVoiceNote(v) => v.caption.text.clone(),
         MessageContent::MessageAudio(a) => a.caption.text.clone(),
         MessageContent::MessageDocument(d) => d.caption.text.clone(),
+        MessageContent::MessagePaidMedia(p) => p.caption.text.clone(),
+        MessageContent::MessageInvoice(i) => stars::invoice_text(i),
         _ => String::new(),
     }
 }
@@ -2706,39 +2755,52 @@ fn unpack_waveform(data: &str) -> Vec<u8> {
         .collect()
 }
 
-pub fn media(content: &MessageContent) -> Option<Media> {
+fn photo_media(photo: &types::Photo) -> Option<Media> {
+    let mut sizes: Vec<&types::PhotoSize> = photo.sizes.iter().collect();
+    sizes.sort_by_key(|s| s.width.max(s.height));
+    let full = *sizes.last()?;
+    let preview = sizes
+        .iter()
+        .find(|s| s.width.max(s.height) >= PREVIEW_MIN_SIDE)
+        .unwrap_or(&full);
+    Some(Media::Photo {
+        preview: FileRef::new(&preview.photo, preview.width, preview.height),
+        full: FileRef::new(&full.photo, full.width, full.height),
+    })
+}
+
+fn video_media(v: &types::Video) -> Media {
+    Media::Video {
+        video: FileRef::new(&v.video, v.width, v.height),
+        thumb: still_thumbnail(v.thumbnail.as_ref()),
+        mini: minithumbnail(v.minithumbnail.as_ref()),
+        duration: v.duration,
+        round: false,
+        listened: true,
+    }
+}
+
+/// What a message carries besides text: one item, or several sold for Stars.
+pub fn media(content: &MessageContent) -> Vec<Media> {
     match content {
-        MessageContent::MessagePhoto(p) => {
-            let mut sizes: Vec<&types::PhotoSize> = p.photo.sizes.iter().collect();
-            sizes.sort_by_key(|s| s.width.max(s.height));
-            let full = *sizes.last()?;
-            let preview = sizes
-                .iter()
-                .find(|s| s.width.max(s.height) >= PREVIEW_MIN_SIDE)
-                .unwrap_or(&full);
-            Some(Media::Photo {
-                preview: FileRef::new(&preview.photo, preview.width, preview.height),
-                full: FileRef::new(&full.photo, full.width, full.height),
-            })
-        }
+        MessageContent::MessagePaidMedia(paid) => stars::paid_media(paid),
+        _ => single_media(content).into_iter().collect(),
+    }
+}
+
+fn single_media(content: &MessageContent) -> Option<Media> {
+    match content {
+        MessageContent::MessagePhoto(p) => photo_media(&p.photo),
+        MessageContent::MessageInvoice(i) => i.product_info.photo.as_ref().and_then(photo_media),
         MessageContent::MessageSticker(s) => Some(sticker_media(&s.sticker)),
         MessageContent::MessageAnimation(a) => {
             let a = &a.animation;
             Some(Media::Animation {
                 file: FileRef::new(&a.animation, a.width, a.height),
+                thumb: still_thumbnail(a.thumbnail.as_ref()),
             })
         }
-        MessageContent::MessageVideo(v) => {
-            let v = &v.video;
-            Some(Media::Video {
-                video: FileRef::new(&v.video, v.width, v.height),
-                thumb: still_thumbnail(v.thumbnail.as_ref()),
-                mini: minithumbnail(v.minithumbnail.as_ref()),
-                duration: v.duration,
-                round: false,
-                listened: true,
-            })
-        }
+        MessageContent::MessageVideo(v) => Some(video_media(&v.video)),
         MessageContent::MessageVideoNote(note) => {
             let v = &note.video_note;
             Some(Media::Video {
@@ -2792,17 +2854,26 @@ pub fn media(content: &MessageContent) -> Option<Media> {
     }
 }
 
+fn photo_files(photo: &types::Photo) -> Vec<&types::File> {
+    photo.sizes.iter().map(|s| &s.photo).collect()
+}
+
+fn video_files(video: &types::Video) -> Vec<&types::File> {
+    std::iter::once(&video.video).chain(video.thumbnail.as_ref().map(|t| &t.file)).collect()
+}
+
 /// Every file attached to a message (all photo sizes, thumbnails, …).
 fn content_files(content: &MessageContent) -> Vec<&types::File> {
     match content {
-        MessageContent::MessagePhoto(p) => p.photo.sizes.iter().map(|s| &s.photo).collect(),
+        MessageContent::MessagePhoto(p) => photo_files(&p.photo),
+        MessageContent::MessageInvoice(i) => i.product_info.photo.as_ref().map(photo_files).unwrap_or_default(),
+        MessageContent::MessagePaidMedia(paid) => stars::paid_files(paid),
         MessageContent::MessageSticker(s) => vec![&s.sticker.sticker],
-        MessageContent::MessageAnimation(a) => vec![&a.animation.animation],
-        MessageContent::MessageVideo(v) => {
-            let mut files = vec![&v.video.video];
-            files.extend(v.video.thumbnail.as_ref().map(|t| &t.file));
-            files
+        MessageContent::MessageAnimation(a) => {
+            let a = &a.animation;
+            std::iter::once(&a.animation).chain(a.thumbnail.as_ref().map(|t| &t.file)).collect()
         }
+        MessageContent::MessageVideo(v) => video_files(&v.video),
         MessageContent::MessageVideoNote(v) => {
             let mut files = vec![&v.video_note.video];
             files.extend(v.video_note.thumbnail.as_ref().map(|t| &t.file));
@@ -2905,6 +2976,25 @@ pub fn content_text(content: &MessageContent, outgoing: bool) -> String {
         MessageContent::MessageExpiredVideoNote => "[video message has expired]".into(),
         MessageContent::MessageExpiredVoiceNote => "[voice message has expired]".into(),
         MessageContent::MessageGift(_) => "🎁 Gift".into(),
+        MessageContent::MessagePaidMedia(p) => with_caption("paid media", &p.caption),
+        MessageContent::MessageInvoice(i) => stars::invoice_text(i),
+        MessageContent::MessagePaymentSuccessful(p) => {
+            format!("💳 Paid {}", stars::fmt_price(&p.currency, p.total_amount))
+        }
+        MessageContent::MessagePaymentRefunded(p) => {
+            format!("💳 Refunded {}", stars::fmt_price(&p.currency, p.total_amount))
+        }
+        MessageContent::MessagePaidMessagesRefunded(p) => {
+            format!("⭐ Refunded {} for messages", stars::fmt_stars(p.star_count))
+        }
+        MessageContent::MessagePaidMessagePriceChanged(p) if p.paid_message_star_count == 0 => {
+            "⭐ Messages are free now".into()
+        }
+        MessageContent::MessagePaidMessagePriceChanged(p) => {
+            format!("⭐ A message costs {} now", stars::fmt_stars(p.paid_message_star_count))
+        }
+        MessageContent::MessageWebAppDataSent(d) => format!("Data from «{}» sent to the bot", d.button_text),
+        MessageContent::MessageBotWriteAccessAllowed(_) => "allowed the bot to write".into(),
         MessageContent::MessageUnsupported => "[not supported by TDLib yet]".into(),
         other => format!("[{}]", variant_name(other)),
     }

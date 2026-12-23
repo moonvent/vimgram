@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::tg::shared::SharedKind;
+
 pub struct Command {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -17,8 +19,11 @@ const fn cmd(name: &'static str, aliases: &'static [&'static str], args: &'stati
 /// Every command `App::run_command` knows, in the order offered.
 pub const COMMANDS: &[Command] = &[
     cmd("answer", &[], "", "answer an incoming call"),
+    cmd("app", &[], "", "open the bot's Mini App"),
     cmd("attach", &["a"], "path", "attach a file"),
     cmd("autostart", &[], "[on|off]", "start with the system"),
+    cmd("avatar", &[], "[path]", "change your profile photo"),
+    cmd("bio", &[], "text | -", "change your bio"),
     cmd("bionic", &[], "[on|off]", "bold word starts"),
     cmd("bot", &[], "[command]", "show or send a bot command"),
     cmd("call", &[], "", "call the person in the open chat"),
@@ -27,15 +32,20 @@ pub const COMMANDS: &[Command] = &[
     cmd("date", &["d"], "01.05.2024", "jump to a day"),
     cmd("emoji", &[], "", "open the emoji picker"),
     cmd("export", &[], "[path]", "save the chat to a file"),
+    cmd("firstname", &[], "name", "change your first name"),
     cmd("folder", &["f"], "[name]", "go to a folder"),
     cmd("font", &[], "[size|family]", "text size or typeface"),
     cmd("hangup", &[], "", "hang up or decline a call"),
     cmd("help", &["h"], "", "show the keys"),
     cmd("inline", &[], "@bot [query] | N | next | close", "search and send inline bot results"),
     cmd("keyboard", &[], "[N]", "toggle the bot keyboard or press a button"),
+    cmd("lastname", &[], "name | -", "change your last name"),
     cmd("later", &["schedule"], "21:00, +30m", "send at a time"),
+    cmd("me", &[], "", "your own profile"),
+    cmd("media", &[], "[kind]", "photos, files, links… of the chat"),
     cmd("mic", &[], "", "toggle the call microphone"),
     cmd("nohlsearch", &["noh", "nohl"], "", "clear the search filter"),
+    cmd("paid", &[], "[on|off]", "pay for messages here without asking"),
     cmd("pinned", &["pin"], "", "jump to the pinned message"),
     cmd("pins", &[], "", "list pinned messages"),
     cmd("poll", &[], "[-m] [-p] Q | A | B", "send a poll"),
@@ -44,10 +54,11 @@ pub const COMMANDS: &[Command] = &[
     cmd("quiz", &[], "Q | *Right | B | ? why", "send a quiz"),
     cmd("restart", &["res"], "", "restart Vimgram"),
     cmd("search", &["s"], "text", "search messages in the chat"),
-    cmd("sidebar", &[], "[on|off]", "the emoji and profile sidebar"),
+    cmd("sidebar", &[], "[on|off]", "the emoji, profile and media sidebar"),
     cmd("silent", &[], "", "send without sound"),
     cmd("speed", &[], "0.25–5", "playback speed"),
     cmd("start", &[], "", "start the bot"),
+    cmd("stars", &[], "", "how many Stars you have"),
     cmd("stoppoll", &[], "", "close your poll"),
     cmd("theme", &[], "[name]", "change the colors"),
     cmd("volume", &[], "[0–100]", "playback volume"),
@@ -114,8 +125,9 @@ pub fn complete(before: &str, src: &Sources) -> Completion {
             fonts.extend(src.fonts.iter().cloned());
             named(&fonts)
         }
-        "autostart" | "bionic" | "sidebar" => named(&["on".to_owned(), "off".to_owned()]),
-        "attach" | "export" => Completion { start, items: paths(arg, src) },
+        "autostart" | "bionic" | "paid" | "sidebar" => named(&["on".to_owned(), "off".to_owned()]),
+        "attach" | "avatar" | "export" => Completion { start, items: paths(arg, src) },
+        "media" => named(&SharedKind::ALL.map(|kind| kind.title().to_lowercase())),
         "vote" => {
             // Each number is a word of its own.
             let word = arg.rsplit(' ').next().unwrap_or("");
@@ -254,7 +266,7 @@ mod tests {
     fn names_complete_by_prefix_and_alias() {
         let src = sources(&none);
         assert_eq!(texts(&complete("vo", &src)), ["volume", "vote", "voters"]);
-        assert_eq!(texts(&complete("f", &src)), ["folder", "font"]);
+        assert_eq!(texts(&complete("f", &src)), ["firstname", "folder", "font"]);
         // An alias offers its command; a full name needs nothing more.
         assert_eq!(texts(&complete("colo", &src)), ["colorscheme"]);
         assert_eq!(texts(&complete("theme", &src)), Vec::<&str>::new());

@@ -99,14 +99,54 @@ In a bot chat, use **Start bot** or `:start` to start it. Private bot links
 can also pass a start parameter. Use **Bot commands** or `:bot` to see the
 bot's command menu, or send a command directly with `:bot help` or `/help`.
 
-Click an inline button below a message, or select the message and use `gB`
-for the first button and `3gB` for the third. Reply keyboards appear above
-the compose box. Use `:keyboard` to toggle one and `:keyboard 3` to press its
-third button. Both keyboards count left to right, then top to bottom.
+Every button says at its bottom right which keys press it: `gs` starts the bot,
+`g/` shows its commands (when it has any), `gA` opens its app, `gK` shows or hides its reply
+keyboard. The buttons under messages, on a reply keyboard, in the command menu,
+the options of a poll and the comments have codes such as `;a` or `;zd`: type
+one to press the button. `;` alone lights the codes up and gives them to
+pictures, reactions and suggested stickers too; `↑`/`↓` then show more of the
+bot's buttons and `Esc` cancels. While writing, `Alt-;` does what `;` does.
+
+The buttons of the selected message also have numbers, left to right, then top
+to bottom: `gB` is the first, `3gB` the third. `:keyboard` shows or hides the
+reply keyboard and `:keyboard 3` presses its third button.
 
 In a writable chat, use `:inline @bot query` to search through an inline bot.
-Click a result or use `:inline 3` to send the third result. Use `:inline next`
-to see the next page and `:inline close` to dismiss the results.
+Send a result by its code, with a click or with `:inline 3`. `gn` or `:inline next`
+shows the next page and `gq` or `:inline close` dismisses the results.
+
+## Mini Apps
+
+**Open app**, `gA` or `:app` in a bot chat opens the bot's Mini App; so do app
+buttons under messages (`gB`), on a reply keyboard, and app links. The app gets
+a window of its own, in Vimgram's colors, one at a time; what it asks for (a
+payment, your phone number, permission to write to you) is asked in that window.
+On Linux this needs WebKitGTK 6 (`webkitgtk6.0` on Fedora, `webkitgtk-6.0` on
+Arch, `libwebkitgtk-6.0-4` on Debian and Ubuntu). Without it, and on other
+systems, the app opens in the browser, where payments and what it sends to the
+bot don't work.
+
+The keys of the window are on its buttons: `Ctrl-Enter` the app's main button,
+`Ctrl-Shift-Enter` its second one, `Ctrl-b` back, `Ctrl-r` reload, `Ctrl-,`
+settings, `Ctrl-1`…`Ctrl-3` the answers to a question. A held key answers
+nothing, so a payment always takes a press of its own.
+
+What an app can't use here: location, biometrics, motion sensors, QR scanning,
+home screen icons and sharing to stories.
+
+## Telegram Stars
+
+Photos and videos sold for Stars show a blurred preview and the price: `Enter`
+or a click asks whether to buy. **Pay** under an invoice and invoice links do
+the same. Only `y` pays, and the question waits while you type.
+
+Some people and groups take Stars for each message. The compose field then
+shows the price, and a message is sent only after `y` (`a`: always in this
+chat, until Vimgram closes; `:paid on` and `:paid off` do the same). With `n`
+nothing is sent and the text comes back to the compose field.
+
+`:stars` shows how many Stars you have. They are bought in Telegram's own apps,
+and so is everything that is paid by card.
 
 ## Keys
 
@@ -139,10 +179,14 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `gu`, `gk` | the first unread message of the topmost private chat (`gu`) or channel (`gk`) with unread ones, opened in the folder it is in |
 | `gc`, click on "💬 N comments" | the comments of a channel post: `i` comments, `r` answers a comment, `Esc` (or `Ctrl-o`) goes back to the post |
 | `Ctrl-o`, `Ctrl-i` | back to the chat (and message, and folder) you came from — by `gu`/`gk`, `gf`, `gc`, a t.me link or opening another chat — and forward again |
+| `;` and the letters on a button (`Alt-;` while writing) | press that button: see [Bots](#bots) |
 | `Alt-e`, `Ctrl-.`, `ge`, `:emoji` | focus the Emoji tab in the current writable chat. Use `h`/`j`/`k`/`l` to move, `Enter` to insert, `Tab`/`[`/`]`/`1`-`0` to switch groups, and `/` to search. `Esc` leaves the search or releases keyboard focus, keeping the sidebar visible |
 | `Alt-i`, `gi`, click the chat header | open and focus the Profile tab. Use `j`/`k` or the arrow keys to move and `y` or `Enter` to copy a field. Hover the masked phone number to reveal it. `Esc` returns focus to the chat |
+| `Alt-o`, `gm`, `:media [kind]` | open and focus the Media tab: the photos and videos, files, links, music, voice messages and GIFs of the chat, newest first, with how many there are. `Tab`/`[`/`]` or `1`-`6` pick the kind, `h`/`j`/`k`/`l` move, `Enter` or a click views, plays, saves and opens the file or follows the link, `gf` goes to the message in the chat, `gg`/`G` to the first and last, `y` copies the link or file name, `Esc` returns focus to the chat |
+| `:me` | your own profile. `c` or `Enter` on the first name, last name or About changes it, `c` on the photo picks a new one |
+| `:firstname Name`, `:lastname Name`, `:bio text`, `:avatar [path]` | the same from anywhere; `-` clears the last name or the bio |
 | `o` in Profile, or `Enter` on the avatar | enlarge the profile photo. Use `j`/`k` or the arrow keys to browse available photos and `Esc` to return to Profile |
-| `:sidebar on`, `:sidebar off` | enable or hide the Emoji and Profile sidebar. The setting is remembered across restarts |
+| `:sidebar on`, `:sidebar off` | enable or hide the sidebar (Emoji, Profile, Media). The setting is remembered across restarts |
 | **Last observed online** in Profile | for `last seen recently`, shows the most recent time the running client received an online status from Telegram. The timestamp is saved locally across restarts |
 | One emoji in the compose field | matching static and animated stickers. Click a sticker to send it, or use `↑` while typing to select the first suggestion, `←`/`→` to move, and `Enter` to send |
 | `gh`, click on "edited" | how the message was edited: its earlier texts under it, oldest first, each with when it was written; `gh` again hides them. Telegram keeps only the last text, so the client records every change it sees (from then on, in any chat, in the archive) |
@@ -155,7 +199,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `Alt-a`, `:answer` | answer an incoming call |
 | `Alt-x`, `:hangup` | hang up or decline a call |
 | `Alt-m`, `:mic` | mute or unmute the call microphone |
-| `gv`, click on the player bar | back to the voice message or music playing in another chat (the bar above the chat shows it; ✕ stops) |
+| `gv`, click on the player bar | back to the voice message or music playing in another chat (the bar above the chat shows it; `gS` or ✕ stops) |
 | `]` `+` / `[` `-` / `=` | speed up / down (0.25x–5x) / reset to 1x; voice messages, music, videos and round videos each remember their own speed |
 | `m` | mute or unmute the chat (under the cursor in the list, otherwise the open one) |
 | `U` | leave the group or unsubscribe from the channel (asks first); joins one you are not in. Channels you can't post in show these two keys instead of the compose line |

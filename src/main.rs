@@ -27,11 +27,17 @@ mod tray;
 mod view;
 mod vim;
 mod voice;
+mod webapp;
 
 use app::App;
 use config::Config;
 
 fn main() -> iced::Result {
+    // The window of a Mini App: this binary again, as a helper (webapp.rs).
+    if std::env::args().nth(1).as_deref() == Some("--webapp") {
+        webapp::main();
+        return Ok(());
+    }
     let cfg = match Config::load() {
         Ok(cfg) => cfg,
         Err(e) => {

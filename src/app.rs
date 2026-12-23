@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,18 @@ use crate::tg::{
 use crate::view;
 use crate::vim::{Action, History, Input, Mode, NKey, Pending, TextAction, TextPending, normalize};
 use crate::voice::Recorder;
+
+mod account;
+mod apps;
+mod hints;
+mod shared;
+mod stars;
+
+pub use hints::Target;
+use hints::Hints;
+pub use shared::{SharedItem, SharedPanel};
+pub use stars::with_balance;
+use stars::{Unpaid, bill_and_balance, paid_words, too_few};
 
 const HISTORY_PAGE: i32 = 50;
 /// Keep fetching older history until at least this many messages are loaded.
@@ -75,14 +87,32 @@ pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  Alt-e focus emoji  Alt-i show profile  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  gm/:media photos, files, links (there: Enter open, gf in chat)  gA/:app Mini App  :stars  :paid  :me  Alt-e focus emoji  Alt-i show profile  Alt-o media  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  gS stop it  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
                     gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
-                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  [N]gx link  [N]gB bot button  :start  :bot  :keyboard  :inline @bot query  ^o/^i back/forward between chats  \
+                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  [N]gx link  ; then letters on a button (Alt-; while writing) press it  [N]gB bot button  gs/:start  g//:bot commands  gK/:keyboard  :inline @bot query  gn/gq next/close inline results  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    AppOpened { id: u64, result: Result<tg::apps::AppPage, String> },
+    AppEvent(u64, crate::webapp::Event),
+    AppAnswer(u64, apps::AppAnswer),
+    /// The bot's app of the open chat.
+    OpenChatApp,
+    ChatExtras(i64, tg::apps::ChatExtras),
+    BillReady(Result<(tg::stars::Bill, Option<i64>), String>),
+    Paid { bill: tg::stars::Bill, result: Result<(), String> },
+    StarBalance { show: bool, result: Result<i64, String> },
+    ShowShared,
+    SharedKind(tg::shared::SharedKind),
+    ClickShared(usize),
+    SharedCounts { chat_id: i64, thread: i64, counts: [i32; tg::shared::SharedKind::ALL.len()] },
+    SharedPage { request: u64, result: Result<tg::shared::SharedPage, String> },
+    OwnChat(Result<i64, String>),
+    EditProfileRow(ProfileRow),
+    AvatarPicked(Option<PathBuf>),
+    AccountChanged(&'static str, Result<(), String>),
     Tg(Vec<Update>),
     CallEvent(ntgcalls::Event),
     CallCreated(Result<i32, String>),
@@ -354,6 +384,7 @@ pub enum Pane {
     Chats,
     Messages,
     Emoji,
+    Shared,
 }
 
 /// Completions offered for the command line (`complete::complete`).
@@ -486,6 +517,11 @@ pub enum Confirm {
     Delete { chat_id: i64, ids: Vec<i64> },
     Leave { chat_id: i64, title: String },
     BotAlert(String),
+    /// Paid media or an invoice, and the Stars there are.
+    Pay { bill: tg::stars::Bill, balance: Option<i64> },
+    PaidMessages(Unpaid),
+    /// A Mini App from a link, which learns who opens it.
+    OpenApp { source: tg::apps::AppSource, title: String, bot: String },
     /// Esc with nothing left to cancel.
     Quit,
 }
@@ -663,7 +699,6 @@ pub struct OpenChat {
     pub bot_starting: bool,
     bot_started: bool,
     pub bot_menu_open: bool,
-    pub bot_commands: Vec<tdlib_rs::types::BotCommand>,
     pub inline_search: Option<InlineSearch>,
     reply_keyboard: (i64, Option<tg::BotKeyboard>),
     reply_keyboard_hidden: bool,
@@ -672,6 +707,8 @@ pub struct OpenChat {
     /// while the cursor stays on it, the list stays where the wheel left it
     /// (no bringing a tall message back to its edge).
     wheeled: Option<i64>,
+    /// The bot's app and the price of a message.
+    pub extras: tg::apps::ChatExtras,
 }
 
 pub struct InlineSearch {
@@ -712,6 +749,11 @@ impl Shown {
 }
 
 impl OpenChat {
+    /// The commands the bot has registered, as far as known.
+    pub fn bot_commands(&self) -> &[tdlib_rs::types::BotCommand] {
+        self.extras.commands.as_deref().unwrap_or_default()
+    }
+
     fn new(id: i64) -> Self {
         OpenChat {
             id,
@@ -722,6 +764,7 @@ impl OpenChat {
             shift: 0.0,
             drawn: None,
             wheeled: None,
+            extras: Default::default(),
             heights: HashMap::new(),
             heights_width: 0.0,
             loading: false,
@@ -736,7 +779,6 @@ impl OpenChat {
             bot_starting: false,
             bot_started: false,
             bot_menu_open: false,
-            bot_commands: Vec::new(),
             inline_search: None,
             reply_keyboard: (0, None),
             reply_keyboard_hidden: false,
@@ -1208,6 +1250,7 @@ pub struct App {
     /// The cursor of the chat list is on this message of `global`.
     pub hit: Option<usize>,
     pub pending: Pending,
+    hints: Hints,
     pub text_pending: TextPending,
     /// Read mode: the message whose text has the cursor, and that text.
     pub reading: Option<(i64, Input)>,
@@ -1255,6 +1298,26 @@ pub struct App {
     draft_sent: tg::Draft,
     /// A `SaveDraft` is on its way.
     draft_due: bool,
+    /// Your own user id, 0 until known.
+    me: i64,
+    /// The Media tab of the sidebar.
+    pub shared: Option<SharedPanel>,
+    shared_request: u64,
+    /// The picture picked in it, on its way.
+    open_after: Option<shared::OpenAfter>,
+    /// The Mini App open in its own window.
+    mini_app: Option<apps::MiniApp>,
+    app_request: u64,
+    /// Its page, should there be no window for it.
+    app_url: String,
+    /// Your Stars, once known.
+    pub stars: Option<i64>,
+    /// Chats whose price for a message is paid without asking.
+    agreed: HashMap<i64, i64>,
+    /// Payments to ask about, the next one first.
+    questions: VecDeque<Confirm>,
+    /// When the last of them came up.
+    asked_at: Instant,
 }
 
 fn window_settings(size: Size) -> window::Settings {
@@ -1420,6 +1483,7 @@ impl App {
             completed_file_sizes: HashMap::new(),
             hit: None,
             pending: Pending::default(),
+            hints: Hints::default(),
             text_pending: TextPending::default(),
             reading: None,
             bionic: config::load_bionic(),
@@ -1451,6 +1515,17 @@ impl App {
             draft_chat: None,
             draft_sent: tg::Draft::default(),
             draft_due: false,
+            me: 0,
+            shared: None,
+            shared_request: 0,
+            open_after: None,
+            mini_app: None,
+            app_request: 0,
+            app_url: String::new(),
+            stars: None,
+            agreed: HashMap::new(),
+            questions: VecDeque::new(),
+            asked_at: Instant::now(),
         };
         if let Err(e) = theme {
             app.error(e);
@@ -1978,9 +2053,11 @@ impl App {
         let task = self.handle(message);
         self.sync_ring();
         self.sync_emoji();
-        let profile = self.sync_profile();
+        let profile = Task::batch([self.sync_profile(), self.sync_shared(), self.open_awaited()]);
+        self.ask_next();
         let stickers = self.refresh_sticker_suggestions();
         let keyboard = self.sync_reply_keyboard();
+        self.sync_hints();
         let read = self.end_preview();
         let follow = self.follow_compose_cursor();
         let draft = self.draft_changed();
@@ -1996,6 +2073,7 @@ impl App {
             || !self.attachments.is_empty()
             || self.emoji.as_ref().is_some_and(|p| p.react.is_some())
             || self.profile_row.is_some()
+            || self.shared_focused()
             || self.viewer_keys()
             || !self.can_write_message()
             || !self.writing_permissions().stickers
@@ -2071,7 +2149,7 @@ impl App {
         if self.mode == Mode::Text {
             self.mode = Mode::Normal;
         }
-        Task::perform(tg::send_sticker(chat_id, file, emoji.to_owned(), options), Message::Done)
+        Task::perform(tg::send_sticker(chat_id, file, emoji.to_owned(), self.priced(chat_id, options)), Message::Done)
     }
 
     /// The compose line as the chat's draft; not while it edits a message
@@ -2676,6 +2754,34 @@ impl App {
             }
             Message::ShowEmoji => self.act(Action::Emoji),
             Message::ShowProfile => self.act(Action::Profile),
+            Message::ShowShared => self.act(Action::Shared),
+            Message::SharedKind(kind) => self.set_shared_kind(kind),
+            Message::ClickShared(index) => self.click_shared(index),
+            Message::SharedCounts { chat_id, thread, counts } => {
+                self.on_shared_counts(chat_id, thread, counts);
+                Task::none()
+            }
+            Message::SharedPage { request, result } => self.on_shared_page(request, result),
+            Message::AppOpened { id, result } => self.on_app_opened(id, result),
+            Message::AppEvent(id, event) => self.on_app_event(id, event),
+            Message::AppAnswer(id, answer) => self.on_app_result(id, answer),
+            Message::OpenChatApp => self.open_chat_app(),
+            Message::ChatExtras(chat_id, extras) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id) {
+                    open.extras = extras;
+                }
+                Task::none()
+            }
+            Message::BillReady(result) => self.on_bill(result),
+            Message::Paid { bill, result } => self.on_paid(&bill, result),
+            Message::StarBalance { show, result } => self.on_star_balance(show, result),
+            Message::OwnChat(result) => self.on_own_chat(result),
+            Message::EditProfileRow(row) => {
+                self.viewer_focused = false;
+                self.edit_profile_row(row).unwrap_or_else(Task::none)
+            }
+            Message::AvatarPicked(path) => path.map_or_else(Task::none, |path| self.set_avatar(path)),
+            Message::AccountChanged(what, result) => self.on_account_changed(what, result),
             Message::SupergroupMemberCount(id, count) => {
                 if let Some(count) = count.filter(|count| *count > 0) {
                     self.member_counts.entry(tg::ProfileTarget::Supergroup(id)).or_insert(count);
@@ -2855,14 +2961,15 @@ impl App {
             }
             Message::ToggleBotMenu => self.toggle_bot_menu(),
             Message::BotCommands(chat_id, result) => {
-                if let Some(open) = self.open.as_mut().filter(|open| open.id == chat_id && open.bot_menu_open) {
-                    match result {
-                        Ok(commands) if !commands.is_empty() => open.bot_commands = commands,
-                        result => {
-                            open.bot_menu_open = false;
-                            self.info(result.err().unwrap_or_else(|| "This bot has no command menu".into()));
+                match (self.open.as_mut().filter(|open| open.id == chat_id), result) {
+                    (Some(open), Ok(commands)) => {
+                        open.extras.commands = Some(commands);
+                        if !open.bot_menu_open {
+                            return self.toggle_bot_menu();
                         }
                     }
+                    (Some(_), Err(e)) => self.error(e),
+                    (None, _) => {}
                 }
                 Task::none()
             }
@@ -2966,10 +3073,19 @@ impl App {
             Message::ToLatest => self.to_latest(),
             Message::LinkResolved { from, result } => match result {
                 Ok(target) => {
-                    if let Some(from) = from {
+                    if let Some(from) = from
+                        && matches!(target, tg::LinkTarget::Chat(..) | tg::LinkTarget::Bot { .. })
+                    {
                         self.remember_jump(from);
                     }
                     match target {
+                        tg::LinkTarget::App { source, title, bot, ask: true } => {
+                            self.status = None;
+                            self.confirm = Some(Confirm::OpenApp { source, title, bot });
+                            Task::none()
+                        }
+                        tg::LinkTarget::App { source, title, .. } => self.open_app(source, title),
+                        tg::LinkTarget::Invoice(name) => self.ask_to_pay(tg::stars::Invoice::Name(name)),
                         tg::LinkTarget::Chat(chat_id, msg_id) => self.open_chat_at(chat_id, msg_id),
                         tg::LinkTarget::Bot { chat_id, user_id, parameter, autostart } => {
                             let open = self.open_chat_at(chat_id, None);
@@ -3598,8 +3714,12 @@ impl App {
                     }
                 }
             }
-            Update::MessageSendFailed(u) => {
-                tg::sent_silently(u.message.chat_id, u.old_message_id);
+            Update::MessageSendFailed(u) => self.on_send_failed(u),
+            Update::OwnedStarCount(u) => self.stars = Some(u.star_amount.star_count),
+            Update::Option(u) if u.name == "my_id" => {
+                if let tdlib_rs::enums::OptionValue::Integer(id) = u.value {
+                    self.me = id.value;
+                }
             }
             Update::MessageContent(u) => {
                 // Kept for every chat, open or not: Telegram keeps only the last text.
@@ -3615,7 +3735,10 @@ impl App {
                 {
                     let msg = &mut open.msgs[i];
                     let shown_voters = msg.poll.as_ref().map(poll_voters_shown).unwrap_or_default();
-                    msg.media = tg::media(&u.new_content).into_iter().collect();
+                    msg.media = tg::media(&u.new_content);
+                    if tg::stars::is_paid(&u.new_content) {
+                        msg.bot_buttons.retain(|row| !row.iter().any(|button| button.action == tg::BotAction::Buy));
+                    }
                     msg.text = tg::message_text(&u.new_content, msg.outgoing);
                     msg.links = tg::content_links(&u.new_content, &msg.text);
                     msg.styles = tg::content_styles(&u.new_content, &msg.text);
@@ -3671,7 +3794,12 @@ impl App {
                         let msg = &mut open.msgs[i];
                         msg.edited = u.edit_date != 0;
                         if msg.id == u.message_id {
-                            msg.bot_buttons = tg::inline_buttons(u.reply_markup.as_ref());
+                            let buttons = tg::inline_buttons(u.reply_markup.as_ref());
+                            // An invoice without buttons keeps the one we gave it.
+                            let ours = msg.bot_buttons.iter().flatten().any(|button| button.action == tg::BotAction::Buy);
+                            if !(ours && buttons.is_empty()) {
+                                msg.bot_buttons = buttons;
+                            }
                         }
                     }
                     if open.reply_keyboard.0 == u.message_id
@@ -4526,6 +4654,7 @@ impl App {
             wanted.push((photo.full, Kind::Image, Size::ZERO, media::PRIORITY_VIEWER));
             wanted.push((photo.preview, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
         }
+        wanted.extend(self.shared_thumbs().into_iter().map(|file| (file, Kind::Image, Size::ZERO, media::PRIORITY_INLINE)));
         if let Some(suggestions) = &self.sticker_suggestions {
             for sticker in &suggestions.items {
                 if let Some(file) = sticker.inline_file() {
@@ -4653,7 +4782,12 @@ impl App {
             self.draft_sent = draft;
         }
         self.found = None;
-        Task::batch([saved, Task::perform(tg::open_chat(id), Message::Done)])
+        let extras = self.chats.get(&id).map(|chat| tg::ProfileTarget::from(&chat.source)).map_or_else(Task::none, |target| {
+            Task::perform(tg::apps::chat_extras(target), move |result| {
+                Message::ChatExtras(id, result.unwrap_or_default())
+            })
+        });
+        Task::batch([saved, extras, Task::perform(tg::open_chat(id), Message::Done)])
     }
 
     /// `gc` on a channel post: find its comments.
@@ -4754,7 +4888,7 @@ impl App {
         } else if options.silent {
             self.info("Sent without sound");
         }
-        Task::perform(tg::send_text(chat_id, text, options), Message::Done)
+        Task::perform(tg::send_text(chat_id, text, self.priced(chat_id, options)), Message::Done)
     }
 
     fn pick_files(&mut self) -> Task<Message> {
@@ -4825,7 +4959,7 @@ impl App {
             1 => "Sending the file…".to_owned(),
             n => format!("Sending {} files…", tg::fmt_count(n)),
         });
-        Task::perform(tg::send_files(chat_id, paths, caption, options), Message::Done)
+        Task::perform(tg::send_files(chat_id, paths, caption, self.priced(chat_id, options)), Message::Done)
     }
 
     /// `:autostart` shows the state, `:autostart on|off` changes it.
@@ -4948,6 +5082,7 @@ impl App {
                     let (file, name) = (*file, name.clone());
                     self.save_file(file, name, None)
                 }
+                Media::Locked { .. } => self.buy_message(msg_id),
                 _ => Task::none(),
             },
         }
@@ -5615,12 +5750,19 @@ impl App {
         if self.profile_gallery.is_some() {
             return self.key_profile_gallery(normalize(key, physical, mods));
         }
+        if self.hinting().is_some() {
+            return self.key_hint(normalize(key, physical, mods));
+        }
+        if self.starts_hint(normalize(key, physical, mods)) {
+            return self.start_hint();
+        }
         if (mods.alt() || mods.control()) && self.auth == Auth::Ready && self.confirm.is_none()
             && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal | Mode::Read)
         {
             match normalize(key, physical, mods) {
                 Some(NKey::Alt('e') | NKey::Ctrl('.')) => return self.act(Action::Emoji),
                 Some(NKey::Alt('i')) => return self.act(Action::Profile),
+                Some(NKey::Alt('o')) => return self.act(Action::Shared),
                 // What plays, while writing about it: pause, nudge, quote the time.
                 Some(NKey::Alt('a')) => return self.answer_call(),
                 Some(NKey::Alt('x')) => return self.hang_up_call(None),
@@ -5643,6 +5785,9 @@ impl App {
         }
         if self.profile_row.is_some() && self.profile_visible() && self.confirm.is_none() {
             return self.key_profile(normalize(key, physical, mods));
+        }
+        if self.shared_focused() && !matches!(self.mode, Mode::Command | Mode::Search | Mode::Record) {
+            return self.key_shared(normalize(key, physical, mods));
         }
         let emoji_focused = self.emoji.as_ref().is_some_and(|picker| picker.focused);
         if self.mode == Mode::Insert && !emoji_focused && mods.is_empty()
@@ -5730,6 +5875,9 @@ impl App {
 
     fn unfocus_sidebar(&mut self) {
         self.profile_row = None;
+        if let Some(panel) = &mut self.shared {
+            panel.focused = false;
+        }
         if let Some(picker) = &mut self.emoji {
             if picker.react.is_some() {
                 self.close_emoji();
@@ -5835,6 +5983,13 @@ impl App {
                 self.status = None;
             }
             Some(NKey::Char('o')) => return self.open_profile_photos(),
+            Some(key @ (NKey::Char('c') | NKey::Enter))
+                if let Some(row) = self.profile_row
+                    && (key == NKey::Char('c') || row != ProfileRow::Photo)
+                    && self.own_row_editable(row) =>
+            {
+                return self.edit_profile_row(row).unwrap_or_else(Task::none);
+            }
             Some(NKey::Enter) if self.profile_row == Some(ProfileRow::Photo) => return self.open_profile_photos(),
             Some(NKey::Char('y') | NKey::Ctrl('c') | NKey::Enter) => {
                 if let Some(ProfileRow::Field(selected)) = self.profile_row
@@ -5983,6 +6138,7 @@ impl App {
         let known_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
         Task::batch([
             Task::perform(tg::profile(target), move |result| Message::ProfileDetails { request, result }),
+            if self.is_me(chat_id) { self.load_stars(false) } else { Task::none() },
             Task::perform(
                 async move {
                     let (count, first) = futures::join!(
@@ -6154,6 +6310,14 @@ impl App {
                 return Task::none();
             }
             Some(Confirm::BotAlert(_)) => return Task::none(),
+            Some(Confirm::OpenApp { source, title, .. }) if matches!(key, NKey::Char('y') | NKey::Enter) => {
+                return self.open_app(source, title);
+            }
+            Some(Confirm::OpenApp { .. }) => {
+                self.info("Not opened");
+                return Task::none();
+            }
+            Some(question @ (Confirm::Pay { .. } | Confirm::PaidMessages(_))) => return self.key_pay(question, key),
             Some(Confirm::Quit) if matches!(key, NKey::Char('y') | NKey::Enter) => return self.handle(Message::Quit),
             Some(Confirm::Quit) => {
                 self.info("Not quitting");
@@ -6851,7 +7015,7 @@ impl App {
             options.reply_to = Some(id);
             self.compose = Compose::New;
         }
-        Task::perform(tg::send_poll(chat_id, poll, options), Message::Done)
+        Task::perform(tg::send_poll(chat_id, poll, self.priced(chat_id, options)), Message::Done)
     }
 
     fn run_command(&mut self, line: &str) -> Task<Message> {
@@ -6889,6 +7053,14 @@ impl App {
                 }
                 self.error("Use :keyboard N with a bot reply keyboard");
             }
+            ("app", None) => return self.open_chat_app(),
+            ("paid", arg) => self.paid_command(arg),
+            ("stars", None) => return self.load_stars(true),
+            ("media", kind) => return self.media_command(kind),
+            ("me", None) => return self.open_own_profile(),
+            ("firstname" | "lastname" | "bio", arg) => return self.account_command(cmd, arg),
+            ("avatar", None) => return self.pick_avatar(),
+            ("avatar", Some(path)) => return self.set_avatar(expand_home(path)),
             ("call", None) => return self.start_call(),
             ("answer", None) => return self.answer_call(),
             ("hangup", None) => return self.hang_up_call(None),
@@ -7186,6 +7358,7 @@ impl App {
                             .iter()
                             .position(|x| x.audible().is_some() && x.audible() == playing)
                             .or_else(|| m.media.iter().position(|x| x.viewable() || x.audible().is_some()))
+                            .or_else(|| m.media.iter().position(|x| matches!(x, Media::Locked { .. })))
                             // Files one after another, the next one not saved yet.
                             .or_else(|| m.media.iter().position(|x| self.unsaved(x).is_some()))
                             .or_else(|| m.media.iter().position(|x| matches!(x, Media::Document { .. })))?;
@@ -7234,7 +7407,18 @@ impl App {
                 Task::none()
             }
             Action::Document { index, action } => self.document_action(index, action),
-            Action::Profile => self.show_profile(),
+            Action::Profile => {
+                self.shared = None;
+                self.show_profile()
+            }
+            Action::Shared => self.show_shared(),
+            Action::App => self.open_chat_app(),
+            Action::BotStart => self.start_bot(),
+            Action::BotCommands => self.toggle_bot_menu(),
+            Action::BotKeyboard => self.handle(Message::ToggleBotKeyboard),
+            Action::InlineNext => self.inline_next(),
+            Action::InlineClose => self.handle(Message::CloseInline),
+            Action::StopPlaying => self.handle(Message::StopVoice),
             Action::React => match (self.open.as_ref().map(|o| o.id), self.focused_message().map(|m| m.id)) {
                 (Some(chat_id), Some(msg_id)) => {
                     Task::perform(tg::available_reactions(chat_id, msg_id), move |result| Message::Reactions {
@@ -7561,13 +7745,23 @@ impl App {
             return Task::none();
         };
         let open = self.open.as_mut().unwrap();
-        open.inline_search = None;
-        open.bot_menu_open = !open.bot_menu_open;
-        if !open.bot_menu_open {
+        if open.bot_menu_open {
+            open.bot_menu_open = false;
             return Task::none();
         }
-        let chat_id = open.id;
-        Task::perform(tg::bot_commands(user_id), move |result| Message::BotCommands(chat_id, result))
+        // Opened only with something to show, or the panel would jump.
+        match &open.extras.commands {
+            Some(commands) if commands.is_empty() => self.info("This bot has no commands"),
+            Some(_) => {
+                open.inline_search = None;
+                open.bot_menu_open = true;
+            }
+            None => {
+                let chat_id = open.id;
+                return Task::perform(tg::bot_commands(user_id), move |result| Message::BotCommands(chat_id, result));
+            }
+        }
+        Task::none()
     }
 
     fn send_bot_command(&mut self, chat_id: i64, text: String) -> Task<Message> {
@@ -7580,7 +7774,7 @@ impl App {
             self.error("Can't send a bot command in this chat");
             return Task::none();
         }
-        Task::perform(tg::send_bot_text(chat_id, text, options), Message::Done)
+        Task::perform(tg::send_bot_text(chat_id, text, self.priced(chat_id, options)), Message::Done)
     }
 
     fn inline_bot_button(&mut self, chat_id: i64, id: i64, index: usize) -> Task<Message> {
@@ -7603,6 +7797,8 @@ impl App {
                 let from = (chat_id, id);
                 Task::perform(tg::private_chat(user), move |result| Message::GoTo { from, msg_id: None, result })
             }
+            Some(tg::BotAction::App(url)) => self.open_button_app(chat_id, id, url),
+            Some(tg::BotAction::Buy) => self.buy_message(id),
             Some(_) => {
                 self.error("This type of bot button isn't supported");
                 Task::none()
@@ -7694,7 +7890,7 @@ impl App {
             reply_to: if let Compose::Reply(id) = self.compose { Some(id) } else { None },
             ..SendOptions::default()
         };
-        Task::perform(tg::send_inline_result(chat_id, query_id, id, options), move |result| {
+        Task::perform(tg::send_inline_result(chat_id, query_id, id, self.priced(chat_id, options)), move |result| {
             Message::InlineResultSent { chat_id, request, result }
         })
     }
@@ -7738,6 +7934,15 @@ impl App {
             self.error(format!("The keyboard has no button #{}", index + 1));
             return Task::none();
         };
+        if let tg::BotAction::App(url) = &button.action {
+            let (url, label) = (url.clone(), button.label.clone());
+            let Some(bot_id) = self.open_bot() else {
+                self.error("Apps of a keyboard open only in the bot's own chat");
+                return Task::none();
+            };
+            let title = self.bot_name(bot_id);
+            return self.open_app(tg::apps::AppSource::Keyboard { bot_id, url, label }, title);
+        }
         if !matches!(button.action, tg::BotAction::SendText) {
             self.error("This type of bot button isn't supported");
             return Task::none();
@@ -7749,7 +7954,7 @@ impl App {
         };
         open.reply_keyboard_sending = true;
         let options = SendOptions { thread, reply_to: (!private).then_some(id), ..SendOptions::default() };
-        Task::perform(tg::send_bot_text(chat_id, text, options), move |result| Message::BotKeyboardSent { chat_id, id, hide, result })
+        Task::perform(tg::send_bot_text(chat_id, text, self.priced(chat_id, options)), move |result| Message::BotKeyboardSent { chat_id, id, hide, result })
     }
 
     /// t.me links open here (at the post, `Ctrl-o` comes back); web and
@@ -7765,7 +7970,8 @@ impl App {
         {
             let from = self.focused_message().map(|m| (m.chat_id, m.id));
             self.info(format!("Opening {url}…"));
-            return Task::perform(tg::resolve_link(url), move |result| Message::LinkResolved { from, result });
+            let chat_id = self.open.as_ref().map_or(0, |open| open.id);
+            return Task::perform(tg::resolve_link(url, chat_id), move |result| Message::LinkResolved { from, result });
         }
         match parsed.as_ref().map(url::Url::scheme) {
             Some("http" | "https" | "mailto") => match open_external(&url) {
@@ -7831,6 +8037,7 @@ impl App {
         });
         let options = SendOptions { reply_to: None, ..options };
         Task::batch(to.into_iter().map(|chat| {
+            let options = self.priced(chat, options);
             let task = tg::forward(chat, forward.from, forward.ids.clone(), comment.clone(), options);
             Task::perform(task, Message::Done)
         }))
@@ -7882,7 +8089,7 @@ impl App {
             self.compose = Compose::New;
         }
         self.info("Sending voice message…");
-        Task::perform(stop_and_send(chat_id, options, recorder), Message::Done)
+        Task::perform(stop_and_send(chat_id, self.priced(chat_id, options), recorder), Message::Done)
     }
 
     fn yank(&mut self) -> Task<Message> {
@@ -7947,6 +8154,7 @@ impl App {
                 self.step(steps * 3)
             }
             Pane::Messages => Task::none(),
+            Pane::Shared => self.scroll_shared(steps),
             Pane::Emoji => {
                 let rows = self.emoji_rows();
                 let count = self.emoji.as_ref().map_or(0, |p| p.items(&self.recent_emoji).len());
