@@ -134,6 +134,31 @@ nothing, so a payment always takes a press of its own.
 What an app can't use here: location, biometrics, motion sensors, QR scanning,
 home screen icons and sharing to stories.
 
+## Settings
+
+`g,` opens the settings of your account; `1`…`7` or `h`/`l` pick a tab, `j`/`k`
+move, and the keys of a row are on its buttons.
+
+- **Profile**: photo, name, About, username, birthday, and the channel shown in
+  your profile.
+- **Folders**: new, rename, reorder, delete. `Enter` opens a folder: which chats
+  are always in it, which are left out, and the kinds of chats it takes in
+  (groups, channels, without the muted ones, …). Deleting a folder keeps its chats.
+- **Security**: the two-step verification password, its recovery email, and the
+  login email. Telegram lets only accounts that already have a login email
+  change it.
+- **Blocked**: who can't write to you; block and unblock.
+- **Devices**: where your account is signed in, sign out one or all others, and
+  after how long idle ones are signed out.
+- **Premium**: whether you have it, prices, what it gives. `subscribe` opens
+  Telegram's payment; one by card has to be finished in Telegram's own apps.
+- **Stars**: balance, subscriptions and history.
+
+To sign in on a new device by QR code, let it show its code, then press `a` in
+Devices and paste a picture of the code (`Ctrl-V`), the path of the picture or
+its `tg://login` link. To sign in *here* that way, press `Tab` on Vimgram's login
+screen and point the phone you are signed in on at the code.
+
 ## Telegram Stars
 
 Photos and videos sold for Stars show a blurred preview and the price: `Enter`
@@ -145,7 +170,7 @@ shows the price, and a message is sent only after `y` (`a`: always in this
 chat, until Vimgram closes; `:paid on` and `:paid off` do the same). With `n`
 nothing is sent and the text comes back to the compose field.
 
-`:stars` shows how many Stars you have. They are bought in Telegram's own apps,
+`:stars` shows how many Stars you have, your subscriptions and the history. They are bought in Telegram's own apps,
 and so is everything that is paid by card.
 
 ## Keys
@@ -171,7 +196,8 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `V` | Visual: select messages with `j`/`k`/`gg`/`G`, then `f` forward, `y` copy their text, `d` delete, `v` marks the whole range; `V`/`Esc` ends it |
 | `dd` | delete message: `y` for everyone, `m` only for me |
 | `ga`, `:attach [path]` | attach photos, videos or files (system file picker without a path); `Enter` sends, the text is the caption |
-| `gp`, click on the pinned bar, `:pin` | jump to the pinned message the bar shows (the newest one above the cursor; `3 / 5` on the right counts them, the oldest is 1); `gp` again goes to the one before it, round to the newest; after it `n` / `N` go to the older / newer pinned messages |
+| `gp`, click on the pinned bar, `:pinned` | jump to the pinned message the bar shows (the newest one above the cursor; `3 / 5` on the right counts them, the oldest is 1); `gp` again goes to the one before it, round to the newest; after it `n` / `N` go to the older / newer pinned messages |
+| `S`, `:pin` | pin the message under the cursor, or unpin a pinned one; asks first: in a group `y` pins and tells everyone, `s` pins silently, in a private chat `y` pins for both and `m` only for you |
 | `gP`, click on the `3 / 5` counter, `:pins` | only the pinned messages, oldest at the top, the cursor on the one the bar showed; `Enter` (on one without media to open) or `Esc` goes to the one under the cursor among all messages |
 | `gf`, click on the reply quote or "Forwarded from" | go to the original of a forwarded message (channel posts and Saved Messages say where it is; otherwise its author's chat), or to the message replied to |
 | `gx`, `3gx`, click on a link | open the first, third, or clicked link of the message, counting in text order: t.me links and @mentions open here, at the post; web and e-mail links in the browser; a #hashtag shows only the chat's messages with it (`Esc` shows all again, at the message under the cursor) |
@@ -186,6 +212,7 @@ Normal mode works in any keyboard layout (`о` = `j`, `Shift+п` = `G`, `х` = `
 | `:me` | your own profile. `c` or `Enter` on the first name, last name or About changes it, `c` on the photo picks a new one |
 | `:firstname Name`, `:lastname Name`, `:bio text`, `:avatar [path]` | the same from anywhere; `-` clears the last name or the bio |
 | `o` in Profile, or `Enter` on the avatar | enlarge the profile photo. Use `j`/`k` or the arrow keys to browse available photos and `Esc` to return to Profile |
+| `g,`, `:settings [tab]`, the gear under the folders | [settings](#settings): profile, folders, security, blocked, devices, Premium, Stars. `:username`, `:birthday`, `:security`, `:blocked`, `:devices`, `:premium` go straight there |
 | `:sidebar on`, `:sidebar off` | enable or hide the sidebar (Emoji, Profile, Media). The setting is remembered across restarts |
 | **Last observed online** in Profile | for `last seen recently`, shows the most recent time the running client received an online status from Telegram. The timestamp is saved locally across restarts |
 | One emoji in the compose field | matching static and animated stickers. Click a sticker to send it, or use `↑` while typing to select the first suggestion, `←`/`→` to move, and `Enter` to send |

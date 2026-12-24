@@ -136,10 +136,15 @@ async fn bot(username: String) -> Res<(i64, types::User)> {
 /// A bot to start, a Mini App or an invoice behind a link; `None`: it
 /// points to something else. `chat_id` is where the link was opened.
 pub(super) async fn link(url: &str, chat_id: i64) -> Res<Option<LinkTarget>> {
+    match functions::get_internal_link_type(url.to_owned(), client()).await {
+        Ok(kind) => target(kind, chat_id).await,
+        Err(_) => Ok(None),
+    }
+}
+
+/// The same for a link TDLib gives as such.
+pub(super) async fn target(kind: enums::InternalLinkType, chat_id: i64) -> Res<Option<LinkTarget>> {
     use enums::InternalLinkType as L;
-    let Ok(kind) = functions::get_internal_link_type(url.to_owned(), client()).await else {
-        return Ok(None);
-    };
     Ok(Some(match kind {
         L::BotStart(link) => {
             let (chat_id, user) = bot(link.bot_username).await?;

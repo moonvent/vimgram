@@ -25,6 +25,7 @@ use crate::voice::Recording;
 
 pub mod account;
 pub mod apps;
+pub mod settings;
 pub mod shared;
 pub mod stars;
 
@@ -693,6 +694,30 @@ pub async fn message_at(chat_id: i64, date: i32) -> Res<i64> {
         .await
         .map_err(err)?;
     Ok(msg.id)
+}
+
+/// Whether `S` would do anything on a message: your rights here, and what it is.
+pub async fn can_pin(chat_id: i64, msg_id: i64) -> bool {
+    functions::get_message_properties(chat_id, msg_id, client())
+        .await
+        .is_ok_and(|enums::MessageProperties::MessageProperties(can)| can.can_be_pinned)
+}
+
+/// Whether a message is pinned; an error when you may not change that.
+pub async fn pin_state(chat_id: i64, msg_id: i64) -> Res<bool> {
+    let enums::MessageProperties::MessageProperties(can) =
+        functions::get_message_properties(chat_id, msg_id, client()).await.map_err(err)?;
+    let enums::Message::Message(msg) = functions::get_message(chat_id, msg_id, client()).await.map_err(err)?;
+    if can.can_be_pinned { Ok(msg.is_pinned) } else { Err("You can't pin messages here".into()) }
+}
+
+/// `only_me` is for private chats; `quiet`: nobody is notified.
+pub async fn pin(chat_id: i64, msg_id: i64, quiet: bool, only_me: bool) -> Res<()> {
+    functions::pin_chat_message(chat_id, msg_id, quiet, only_me, client()).await.map_err(err)
+}
+
+pub async fn unpin(chat_id: i64, msg_id: i64) -> Res<()> {
+    functions::unpin_chat_message(chat_id, msg_id, client()).await.map_err(err)
 }
 
 pub async fn delete(chat_id: i64, ids: Vec<i64>, revoke: bool) -> Res<()> {
@@ -1647,6 +1672,7 @@ pub struct User {
     pub bot: bool,
     /// A bot with a Mini App of its own.
     pub main_app: bool,
+    pub premium: bool,
     emoji_status: Option<(i64, i32)>,
     pub presence: Presence,
     pub deleted: bool,
@@ -1669,6 +1695,7 @@ impl From<&types::User> for User {
             last_name: user.last_name.clone(),
             username: primary_username(user.usernames.as_ref()),
             phone: user.phone_number.clone(),
+            premium: user.is_premium,
             bot: matches!(user.r#type, enums::UserType::Bot(_)),
             main_app: matches!(&user.r#type, enums::UserType::Bot(bot) if bot.has_main_web_app),
             emoji_status,

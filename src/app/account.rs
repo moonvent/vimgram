@@ -135,6 +135,7 @@ impl App {
                 if self.open.as_ref().is_some_and(|open| self.is_me(open.id)) {
                     self.profile = None;
                 }
+                return self.load_settings();
             }
             Err(e) => self.error(format!("{what} not changed: {e}")),
         }

@@ -25,8 +25,10 @@ use crate::tg::{self, ChatKind, FileRef, Media, Membership, Msg, Presence, Previ
 use crate::vim::{Input, Mode};
 
 pub mod codes;
+mod settings;
 mod shared;
 use codes::{code_label, cornered, covered, key_label, over};
+pub use settings::settings_fit;
 pub use shared::{shared_grid, shared_thumb};
 
 pub const FOLDER_W: f32 = 76.0;
@@ -545,6 +547,9 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
         auth_screen(app)
     } else if let Some(gallery) = &app.profile_gallery {
         profile_gallery(app, gallery)
+    } else if let Some(open) = &app.settings {
+        // A call still has to be answered.
+        column(call_bar(app)).push(settings::settings_view(app, open)).into()
     } else if let Some(viewer) = media_viewer(app).filter(|_| !app.viewer_side) {
         viewer
     } else {
@@ -1003,8 +1008,13 @@ fn folder_strip(app: &App) -> Element<'_, Message> {
         .into()
     });
 
+    let gear = column![text("⚙").size(20), key_label("g,")].spacing(2).align_x(Alignment::Center);
+    let settings = mouse_area(container(gear).center_x(Length::Fill).padding([6, 0]))
+        .on_press(Message::Settings(crate::app::settings::Event::Open(crate::app::settings::Tab::Profile)))
+        .interaction(Interaction::Pointer);
+    let folders = container(Column::with_children(items)).height(Length::Fill).clip(true);
     mouse_area(
-        container(Column::with_children(items))
+        container(column![folders, settings])
             .width(FOLDER_W)
             .height(Length::Fill)
             .style(|t: &Theme| container::Style {
@@ -2562,6 +2572,9 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
             keys.push(("e", "edit"));
         }
         keys.push(("f", "forward"));
+        if let Some(word) = app.pin_word(m) {
+            keys.push(("S", word));
+        }
     }
     if !m.text.is_empty() {
         keys.push(("yy", "copy"));
@@ -3623,10 +3636,18 @@ fn auth_screen(app: &App) -> Element<'_, Message> {
             if hint.is_empty() { String::new() } else { format!("Hint: {hint}") },
             true,
         ),
+        Auth::Email => ("Email for login codes", "Telegram asks for one with this account".into(), false),
+        Auth::EmailCode { pattern } => ("Code from the email", format!("Sent to {pattern}"), false),
+        Auth::Name => (
+            "Your first and last name",
+            "A new account. By going on you accept telegram.org/tos".into(),
+            false,
+        ),
+        Auth::Qr(_) => return qr_screen(app),
         Auth::Info(info) => (info.as_str(), String::new(), false),
         Auth::Ready => unreachable!("auth screen is only shown before login"),
     };
-    let asks_input = matches!(app.auth, Auth::Phone | Auth::Code | Auth::Password { .. });
+    let asks_input = !matches!(app.auth, Auth::Starting | Auth::Info(_));
     let editing = app.mode == Mode::Insert;
 
     let mut form = column![
@@ -3636,11 +3657,11 @@ fn auth_screen(app: &App) -> Element<'_, Message> {
         text(hint).size(13).style(muted_text),
     ]
     .spacing(6)
-    .width(380);
+    .width(440);
 
     if asks_input {
         form = form.push(
-            container(input_text(&app.input, if editing { Caret::Bar } else { Caret::Hidden }, mask, "", 380.0 - 24.0, None))
+            container(input_text(&app.input, if editing { Caret::Bar } else { Caret::Hidden }, mask, "", 440.0 - 24.0, None))
                 .padding([8, 12])
                 .width(Length::Fill)
                 .style(move |t: &Theme| {
@@ -3652,12 +3673,45 @@ fn auth_screen(app: &App) -> Element<'_, Message> {
                     style
                 }),
         );
-        form = form.push(
-            keys_text(app, &[("i", "type"), ("Enter", "submit"), ("Esc", "normal mode"), (":q", "quit")]).size(12),
-        );
+        let mut keys = vec![("i", "type"), ("Enter", "submit"), ("Esc", "normal mode"), (":q", "quit")];
+        if app.auth != Auth::Name {
+            keys.insert(2, ("Tab", "sign in by QR code"));
+        }
+        form = form.push(keys_text(app, &keys).size(12));
     }
 
     center(form).into()
+}
+
+/// Black on white whatever the theme: cameras want it so.
+fn qr_screen(app: &App) -> Element<'_, Message> {
+    let code: Element<_> = match &app.login_qr {
+        Some(data) => container(iced::widget::qr_code(data).total_size(260.0).style(|_: &Theme| iced::widget::qr_code::Style {
+            cell: Color::BLACK,
+            background: Color::WHITE,
+        }))
+        .padding(12)
+        .style(|_: &Theme| container::Style {
+            background: Some(Color::WHITE.into()),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        })
+        .into(),
+        None => text("The code can't be drawn").into(),
+    };
+    let steps = "1. Open Telegram where you are signed in\n2. Settings → Devices → Link Desktop Device\n3. Point it at this code";
+    center(
+        column![
+            text("Sign in by QR code").size(18),
+            code,
+            text(steps).size(14).line_height(1.6),
+            text("The code changes by itself every half a minute.").size(12).style(muted_text),
+            keys_text(app, &[("Tab", "phone number instead"), (":q", "quit")]).size(12),
+        ]
+        .spacing(16)
+        .align_x(Alignment::Center),
+    )
+    .into()
 }
 
 /// Timer and a live level meter drawn with block characters.
@@ -3793,6 +3847,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
     let cmdline = matches!(mode, Mode::Command | Mode::Search);
     let label = match app.text_pending.selection(app.text_input()) {
         _ if app.profile_gallery.is_some() => "PHOTOS",
+        _ if app.settings.is_some() && !cmdline => "SETTINGS",
         _ if app.hinting().is_some() => "BUTTON",
         _ if app.profile_row.is_some() => "PROFILE",
         _ if !cmdline && app.shared_focused() => "MEDIA",
@@ -3871,6 +3926,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
 
     let middle: Element<_> = match mode {
         _ if app.confirm.is_some() => {
+            let return_keys;
             let (question, keys): (String, &[_]) = match &app.confirm {
                 Some(Confirm::Delete { ids, .. }) => {
                     let what = if ids.len() > 1 { "these messages" } else { "this message" };
@@ -3886,6 +3942,11 @@ fn status_line(app: &App) -> Element<'_, Message> {
                 Some(Confirm::OpenApp { title, bot, .. }) => {
                     (format!("Open the Mini App {title}? {bot} will know who you are."), &[("y/Enter", "open"), ("n/Esc", "cancel")])
                 }
+                Some(Confirm::Settings { question, yes, .. }) => {
+                    return_keys = [("y", *yes), ("n/Esc", "don't")];
+                    (question.clone(), &return_keys)
+                }
+                Some(Confirm::Pin { how, .. }) => (how.question().to_owned(), how.keys()),
                 Some(Confirm::Leave { title, .. }) => (format!("Leave {title}?"), &[("y/Enter", "leave"), ("n/Esc", "stay")]),
                 _ => ("Quit vimgram?".to_owned(), &[("y/Enter", "quit"), ("n/Esc", "stay")]),
             };
@@ -3904,6 +3965,11 @@ fn status_line(app: &App) -> Element<'_, Message> {
                         color: error.then(|| t.palette().danger),
                     })
                     .into()
+            }
+            (None, _) if app.settings.is_some() => {
+                let hint = app.settings_hint();
+                let keys: Vec<(&str, &str)> = hint.iter().map(|(key, what)| (key.as_str(), *what)).collect();
+                keys_text(app, &keys).size(13).wrapping(Wrapping::None).into()
             }
             (None, Some(hint)) => keys_text(app, &hint).size(13).into(),
             // Writing while something plays: its time can go in the message.
@@ -3926,6 +3992,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
     };
 
     let position = match (&app.open, app.focus) {
+        _ if app.settings.is_some() => String::new(),
         _ if let Some(gallery) = &app.profile_gallery => {
             if gallery.photos.is_empty() {
                 String::new()

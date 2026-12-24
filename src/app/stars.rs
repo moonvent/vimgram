@@ -107,6 +107,7 @@ impl App {
         if self.confirm.is_some() || self.questions.is_empty() {
             return;
         }
+        let typing = typing || self.settings.as_ref().is_some_and(|s| s.typing());
         if typing || self.profile_gallery.is_some() {
             if self.status.is_none() {
                 self.info("Something waits to be paid: Esc shows it");

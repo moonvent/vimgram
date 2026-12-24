@@ -197,6 +197,10 @@ pub enum Action {
     Profile,
     /// Photos, files, links… of the chat (`gm`).
     Shared,
+    /// Profile, folders, security… (`g,`).
+    Settings,
+    /// Pin the message, or unpin it (`S`: it sticks).
+    Pin,
     /// The bot's Mini App (`gA`).
     App,
     /// What the buttons of a bot do: `gs`, `g/`, `gK`, `gn` and `gq`.
@@ -262,6 +266,7 @@ impl Pending {
             (Some('g'), NKey::Char('e')) => Some(Action::Emoji),
             (Some('g'), NKey::Char('i')) => Some(Action::Profile),
             (Some('g'), NKey::Char('m')) => Some(Action::Shared),
+            (Some('g'), NKey::Char(',')) => Some(Action::Settings),
             (Some('g'), NKey::Char('A')) => Some(Action::App),
             (Some('g'), NKey::Char(key @ ('o' | 'O'))) => Some(Action::Document {
                 index: count - 1,
@@ -324,6 +329,7 @@ impl Pending {
             (None, NKey::Char('T')) => Some(Action::PrevTimecode),
             (None, NKey::Char('H')) => Some(Action::SeekBack),
             (None, NKey::Char('L')) => Some(Action::SeekForward),
+            (None, NKey::Char('S')) => Some(Action::Pin),
             (None, NKey::Char('r')) => Some(Action::Reply),
             (None, NKey::Char('R')) => Some(Action::React),
             (None, NKey::Char('v')) => Some(Action::Mark),
@@ -1191,6 +1197,7 @@ mod tests {
 
     #[test]
     fn counts_and_prefixes() {
+        assert_eq!(feed("g,Sg,"), vec![Action::Settings, Action::Pin, Action::Settings]);
         assert_eq!(feed("12j"), vec![Action::Down(12)]);
         assert_eq!(feed("gg"), vec![Action::Top]);
         assert_eq!(feed("yy"), vec![Action::Yank]);

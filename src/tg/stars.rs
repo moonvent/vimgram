@@ -56,7 +56,7 @@ pub fn fmt_stars(stars: i64) -> String {
     format!("{} {}", fmt_count(stars), if stars == 1 { "Star" } else { "Stars" })
 }
 
-fn fmt_period(secs: i32) -> String {
+pub(super) fn fmt_period(secs: i32) -> String {
     match secs / 86_400 {
         0 => format!("every {secs} seconds"),
         1 => "every day".into(),

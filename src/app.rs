@@ -29,10 +29,13 @@ use crate::voice::Recorder;
 mod account;
 mod apps;
 mod hints;
+mod pin;
+pub mod settings;
 mod shared;
 mod stars;
 
 pub use hints::Target;
+pub use pin::Pinning;
 use hints::Hints;
 pub use shared::{SharedItem, SharedPanel};
 pub use stars::with_balance;
@@ -89,12 +92,16 @@ const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes 
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
                     yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  gm/:media photos, files, links (there: Enter open, gf in chat)  gA/:app Mini App  :stars  :paid  :me  Alt-e focus emoji  Alt-i show profile  Alt-o media  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  gS stop it  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
                     gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
-                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  gf original/reply  [N]gx link  ; then letters on a button (Alt-; while writing) press it  [N]gB bot button  gs/:start  g//:bot commands  gK/:keyboard  :inline @bot query  gn/gq next/close inline results  ^o/^i back/forward between chats  \
+                    / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  S/:pin pin or unpin  g,/:settings profile, folders, security, devices, Premium, Stars  gf original/reply  [N]gx link  ; then letters on a button (Alt-; while writing) press it  [N]gB bot button  gs/:start  g//:bot commands  gK/:keyboard  :inline @bot query  gn/gq next/close inline results  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
                     gb/:bionic bold word starts  : then Tab/Shift-Tab completes commands, themes, folders, fonts, files  :folder  :theme  :font [size|family]  :autostart  :cleancache  :restart  :q";
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Settings(settings::Event),
+    /// Whether a message is pinned, when it may be pinned or unpinned.
+    CanPin { chat_id: i64, msg_id: i64, can: bool },
+    PinAsked { chat_id: i64, msg_id: i64, result: Result<bool, String> },
     AppOpened { id: u64, result: Result<tg::apps::AppPage, String> },
     AppEvent(u64, crate::webapp::Event),
     AppAnswer(u64, apps::AppAnswer),
@@ -367,6 +374,13 @@ pub enum Auth {
     Phone,
     Code,
     Password { hint: String },
+    /// Telegram wants an email for the codes, then the code sent there.
+    Email,
+    EmailCode { pattern: String },
+    /// Of a new account.
+    Name,
+    /// The link another device confirms.
+    Qr(String),
     Ready,
     Info(String),
 }
@@ -386,6 +400,7 @@ pub enum Pane {
     Messages,
     Emoji,
     Shared,
+    Settings,
 }
 
 /// Completions offered for the command line (`complete::complete`).
@@ -523,6 +538,9 @@ pub enum Confirm {
     PaidMessages(Unpaid),
     /// A Mini App from a link, which learns who opens it.
     OpenApp { source: tg::apps::AppSource, title: String, bot: String },
+    /// Something of the settings; only `y` goes on.
+    Settings { question: String, yes: &'static str, then: Box<settings::Act> },
+    Pin { chat_id: i64, msg_id: i64, how: Pinning },
     /// Esc with nothing left to cancel.
     Quit,
 }
@@ -532,6 +550,8 @@ enum PasteTarget {
     /// Message (or login) input; `Some(before)` pastes at the start/end.
     Input(Option<bool>),
     Cmdline,
+    /// The question or the filter of the settings.
+    Settings,
 }
 
 /// Per-chat notification override.
@@ -1151,6 +1171,8 @@ pub struct App {
     pub actions: HashMap<i64, Vec<(Sender, &'static str)>>,
     /// Your standing in each supergroup and channel, by supergroup id.
     memberships: HashMap<i64, Membership>,
+    /// Whether the message under the cursor shows the key that pins it.
+    pin_key: Option<pin::PinKey>,
     basic_group_writing: HashMap<i64, GroupWriting>,
     supergroup_writing: HashMap<i64, GroupWriting>,
     member_counts: HashMap<tg::ProfileTarget, i32>,
@@ -1322,6 +1344,13 @@ pub struct App {
     questions: VecDeque<Confirm>,
     /// When the last of them came up.
     asked_at: Instant,
+    /// The settings, over the whole window.
+    pub settings: Option<settings::Settings>,
+    settings_request: u64,
+    /// The code another device takes a picture of to let this one in.
+    pub login_qr: Option<iced::widget::qr_code::Data>,
+    /// Signing in was given up: start anew once TDLib is closed.
+    login_again: bool,
 }
 
 fn window_settings(size: Size) -> window::Settings {
@@ -1423,6 +1452,7 @@ impl App {
             recent_online: RecentOnline { last: last_online, ..RecentOnline::default() },
             actions: HashMap::new(),
             memberships: HashMap::new(),
+            pin_key: None,
             basic_group_writing: HashMap::new(),
             supergroup_writing: HashMap::new(),
             member_counts: HashMap::new(),
@@ -1531,6 +1561,10 @@ impl App {
             agreed: HashMap::new(),
             questions: VecDeque::new(),
             asked_at: Instant::now(),
+            settings: None,
+            settings_request: 0,
+            login_qr: None,
+            login_again: false,
         };
         if let Err(e) = theme {
             app.error(e);
@@ -2087,7 +2121,7 @@ impl App {
         let follow = self.follow_compose_cursor();
         let draft = self.draft_changed();
         // Whatever changed, make sure what is on screen gets downloaded.
-        Task::batch([task, profile, stickers, keyboard, read, follow, draft, self.fetch_visible(), self.sync_tray()])
+        Task::batch([task, profile, stickers, keyboard, read, follow, draft, self.sync_pin_key(), self.fetch_visible(), self.sync_tray()])
     }
 
     fn suggestion_emoji(&self) -> Option<&'static str> {
@@ -2609,6 +2643,12 @@ impl App {
                 Task::none()
             }
             Message::JumpPinned => self.jump_pinned(),
+            Message::CanPin { chat_id, msg_id, can } => {
+                self.on_can_pin(chat_id, msg_id, can);
+                Task::none()
+            }
+            Message::PinAsked { chat_id, msg_id, result } => self.on_pin_asked(chat_id, msg_id, result),
+            Message::Settings(event) => self.on_settings(event),
             Message::ListPinned => self.list_pinned(),
             Message::Picked(paths) => {
                 self.attach(paths);
@@ -2754,6 +2794,7 @@ impl App {
                         let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                         return self.on_paste(Some(text.join(" ")));
                     }
+                    PasteTarget::Settings => return self.paste_files_in_settings(paths),
                     PasteTarget::Input(_) => self.attach(paths),
                 }
                 Task::none()
@@ -3926,21 +3967,39 @@ impl App {
             S::WaitPhoneNumber => prompt(self, Auth::Phone),
             S::WaitCode(_) => prompt(self, Auth::Code),
             S::WaitPassword(p) => prompt(self, Auth::Password { hint: p.password_hint }),
+            // Comes again with a new link every half a minute or so.
             S::WaitOtherDeviceConfirmation(x) => {
-                self.auth = Auth::Info(format!("Confirm this login on another device: {}", x.link));
+                self.login_qr = iced::widget::qr_code::Data::new(&x.link).ok();
+                self.auth = Auth::Qr(x.link);
+                if self.mode != Mode::Command {
+                    self.mode = Mode::Normal;
+                }
+                self.input.clear();
+                self.status = None;
             }
+            S::WaitEmailAddress(_) => prompt(self, Auth::Email),
+            S::WaitEmailCode(x) => prompt(self, Auth::EmailCode { pattern: x.code_info.email_address_pattern }),
+            S::WaitRegistration(_) => prompt(self, Auth::Name),
             S::Ready => {
                 self.auth = Auth::Ready;
+                self.login_qr = None;
                 self.mode = Mode::Normal;
                 self.input.clear();
                 self.status = None;
                 return Task::batch([self.load_more_chats(), weekly_cache_clean(), self.clean_channel_media()]);
             }
-            S::LoggingOut | S::Closing => self.auth = Auth::Info("Closing…".into()),
-            S::Closed => self.auth = Auth::Info("Session closed".into()),
+            S::LoggingOut | S::Closing => {
+                (self.settings, self.login_qr) = (None, None);
+                self.auth = Auth::Info("Closing…".into());
+            }
+            S::Closed if self.login_again => {
+                self.restart = true;
+                return self.handle(Message::Quit);
+            }
+            S::Closed => self.auth = Auth::Info("Signed out. :restart to sign in again".into()),
             _ => {
                 self.auth = Auth::Info(
-                    "This login step (email/registration) is not supported yet — \
+                    "This login step is not supported yet — \
                      finish it in another client first"
                         .into(),
                 );
@@ -4011,7 +4070,7 @@ impl App {
     /// The user can see the window (focused; not minimized, on another
     /// workspace or closed to the tray).
     fn looking(&self) -> bool {
-        self.focused && self.window.is_some()
+        self.focused && self.window.is_some() && self.settings.is_none()
     }
 
     /// Mark messages read, but only while the user is looking: a chat left
@@ -4619,6 +4678,8 @@ impl App {
         if self.auth != Auth::Ready {
             return Task::none();
         }
+        // Folders or people may have gone, or the window shrunk.
+        self.settle_settings();
         let hits = (0..self.global.hits()).filter_map(|i| self.global.hit(i)).map(|m| &m.chat_id);
         let mut wanted: Vec<(i32, Kind, Size, i32)> = self
             .list
@@ -4627,6 +4688,7 @@ impl App {
             .skip(self.chat_top)
             .take(view::chat_rows(self.size))
             .filter_map(|id| self.chats.get(id)?.avatar())
+            .chain(self.settings_avatars())
             .map(|file| (file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR))
             .collect();
 
@@ -4747,6 +4809,7 @@ impl App {
     /// `open_chat_near`, or (`preview`) just glanced at under the cursor:
     /// left unread.
     fn open_chat_as(&mut self, id: i64, at: Option<(i64, bool)>, preview: bool) -> Task<Message> {
+        self.settings = None;
         self.focus = Focus::Messages;
         let at = at.or_else(|| {
             self.chats.get(&id).filter(|chat| chat.unread > 0).map(|chat| (chat.read_inbox, true))
@@ -5054,6 +5117,22 @@ impl App {
         )
     }
 
+    /// Tab while signing in: by a QR code instead, or back from it.
+    fn switch_login(&mut self) -> Task<Message> {
+        match self.auth {
+            Auth::Phone | Auth::Code | Auth::Password { .. } | Auth::Email | Auth::EmailCode { .. } => {
+                self.info("Asking for a QR code…");
+                Task::perform(tg::settings::ask_qr(), Message::Done)
+            }
+            // TDLib can't go back from it.
+            Auth::Qr(_) if !self.login_again => {
+                self.login_again = true;
+                Task::perform(tg::settings::forget_login(), Message::Done)
+            }
+            _ => Task::none(),
+        }
+    }
+
     fn submit_auth(&mut self) -> Task<Message> {
         let value = self.input.as_str().trim().to_owned();
         if value.is_empty() {
@@ -5064,6 +5143,9 @@ impl App {
             Auth::Phone => Task::perform(tg::set_phone(value), Message::Done),
             Auth::Code => Task::perform(tg::check_code(value), Message::Done),
             Auth::Password { .. } => Task::perform(tg::check_password(value), Message::Done),
+            Auth::Email => Task::perform(tg::settings::set_auth_email(value), Message::Done),
+            Auth::EmailCode { .. } => Task::perform(tg::settings::check_auth_email(value), Message::Done),
+            Auth::Name => Task::perform(tg::settings::register(value), Message::Done),
             _ => Task::none(),
         }
     }
@@ -5791,6 +5873,19 @@ impl App {
         if self.profile_gallery.is_some() {
             return self.key_profile_gallery(normalize(key, physical, mods));
         }
+        if self.settings.is_some() && self.mode == Mode::Normal {
+            return match normalize(key, physical, mods) {
+                Some(key) if self.confirm.is_some() => self.key_confirm(key),
+                _ if self.confirm.is_some() => Task::none(),
+                _ => self.key_settings(key, physical, mods, text),
+            };
+        }
+        if self.auth != Auth::Ready
+            && matches!(self.mode, Mode::Insert | Mode::Text | Mode::Normal)
+            && normalize(key, physical, mods) == Some(NKey::Tab)
+        {
+            return self.switch_login();
+        }
         if self.hinting().is_some() {
             return self.key_hint(normalize(key, physical, mods));
         }
@@ -6358,6 +6453,12 @@ impl App {
                 self.info("Not opened");
                 return Task::none();
             }
+            Some(Confirm::Settings { then, .. }) if key == NKey::Char('y') => return self.settings_act(*then),
+            Some(Confirm::Settings { .. }) => {
+                self.info("Nothing changed");
+                return Task::none();
+            }
+            Some(Confirm::Pin { chat_id, msg_id, how }) => return self.key_pin(chat_id, msg_id, how, key),
             Some(question @ (Confirm::Pay { .. } | Confirm::PaidMessages(_))) => return self.key_pay(question, key),
             Some(Confirm::Quit) if matches!(key, NKey::Char('y') | NKey::Enter) => return self.handle(Message::Quit),
             Some(Confirm::Quit) => {
@@ -6906,6 +7007,7 @@ impl App {
                     return self.set_filter(self.cmdline.as_str().to_owned());
                 }
             }
+            PasteTarget::Settings => self.paste_in_settings(&text),
             PasteTarget::Input(position) => {
                 if self.auth == Auth::Ready && self.open.is_none() {
                     self.error("Open a chat first (Enter)");
@@ -7065,6 +7167,18 @@ impl App {
             Some((cmd, arg)) => (cmd, Some(arg.trim())),
             None => (line, None),
         };
+        // What else a command does is behind the settings.
+        let stay = matches!(
+            cmd,
+            "" | "theme" | "colorscheme" | "colo" | "font" | "h" | "help" | "autostart" | "cleancache" | "bionic" | "settings" | "set"
+                | "username" | "birthday" | "devices" | "blocked" | "security" | "premium" | "stars" | "firstname" | "lastname" | "bio"
+                | "avatar" | "answer" | "hangup" | "mic"
+        );
+        let seen = if stay || self.settings.is_none() { Task::none() } else { self.close_settings() };
+        Task::batch([seen, self.do_command(cmd, arg)])
+    }
+
+    fn do_command(&mut self, cmd: &str, arg: Option<&str>) -> Task<Message> {
         match (cmd, arg) {
             ("", _) => {}
             ("q" | "q!" | "qa" | "qa!" | "quit" | "wq" | "x", _) => return self.handle(Message::Quit),
@@ -7096,7 +7210,10 @@ impl App {
             }
             ("app", None) => return self.open_chat_app(),
             ("paid", arg) => self.paid_command(arg),
-            ("stars", None) => return self.load_stars(true),
+            ("settings" | "set", tab) => return self.settings_command(tab),
+            ("devices" | "blocked" | "security" | "premium" | "stars", None) => return self.settings_command(Some(cmd)),
+            ("username", value) => return self.put_in_settings(settings::Ask::Username, value),
+            ("birthday", value) => return self.put_in_settings(settings::Ask::Birthday, value),
             ("media", kind) => return self.media_command(kind),
             ("me", None) => return self.open_own_profile(),
             ("firstname" | "lastname" | "bio", arg) => return self.account_command(cmd, arg),
@@ -7187,7 +7304,8 @@ impl App {
             ("poll", None) => self.error("Usage: :poll [-m] [-p] Question | A | B | C"),
             ("quiz", None) => self.error("Usage: :quiz Question | *Right | Wrong | Wrong [| ? explanation]"),
             ("export", path) => return self.export(path),
-            ("pin" | "pinned", _) => return self.handle(Message::JumpPinned),
+            ("pin", None) => return self.act(Action::Pin),
+            ("pinned", _) => return self.handle(Message::JumpPinned),
             ("pins", _) => return self.handle(Message::ListPinned),
             ("s" | "search", Some(query)) => {
                 self.search_messages = true;
@@ -7453,6 +7571,8 @@ impl App {
                 self.show_profile()
             }
             Action::Shared => self.show_shared(),
+            Action::Settings => self.open_settings(settings::Tab::Profile),
+            Action::Pin => self.ask_pin(),
             Action::App => self.open_chat_app(),
             Action::BotStart => self.start_bot(),
             Action::BotCommands => self.toggle_bot_menu(),
@@ -8196,6 +8316,10 @@ impl App {
             }
             Pane::Messages => Task::none(),
             Pane::Shared => self.scroll_shared(steps),
+            Pane::Settings => {
+                self.scroll_settings(steps);
+                Task::none()
+            }
             Pane::Emoji => {
                 let rows = self.emoji_rows();
                 let count = self.emoji.as_ref().map_or(0, |p| p.items(&self.recent_emoji).len());
