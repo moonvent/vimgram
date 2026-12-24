@@ -8,6 +8,7 @@ mod call;
 mod clipboard;
 mod complete;
 mod config;
+mod cover;
 mod document;
 mod emoji;
 mod export;

@@ -2424,16 +2424,7 @@ fn media_cell<'a>(
                 .width(size.width)
                 .height(size.height)
                 .into(),
-            Some(Loaded::Video(video)) => container(
-                VideoPlayer::new(video)
-                    .width(size.width)
-                    .height(size.height)
-                    .content_fit(ContentFit::Cover),
-            )
-            .width(size.width)
-            .height(size.height)
-            .clip(true)
-            .into(),
+            Some(Loaded::Video(video)) => crate::cover::cover_video(video, size),
             None => match media {
                 Media::Sticker { emoji, .. } => placeholder(size, emoji, 48.0, radius),
                 Media::Animation { .. } => placeholder(size, "GIF", 14.0, radius),
