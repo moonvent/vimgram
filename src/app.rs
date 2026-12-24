@@ -334,6 +334,7 @@ pub enum Message {
     ToggleReaction { msg_id: i64, kind: ReactionKind },
     /// Stickers of custom emoji reactions, by emoji id.
     CustomEmoji(Result<Vec<(i64, Media)>, String>),
+    PostAuthor { chat_id: i64, msg_id: i64, result: Result<i64, String> },
     ClickFolder(usize),
     ClickChat(i64),
     ClickCompose,
@@ -1205,6 +1206,9 @@ pub struct App {
     pub custom_emoji: HashMap<i64, Media>,
     /// Custom emoji already asked for (in flight, found or not).
     custom_emoji_asked: HashSet<i64>,
+    /// The admins behind channel posts, by (chat, message); `None` while
+    /// asked for, or when Telegram doesn't tell.
+    post_authors: HashMap<(i64, i64), Option<i64>>,
     /// Time base for animations: frame = (now - clock) / frame time.
     pub clock: Instant,
     pub now: Instant,
@@ -1453,6 +1457,7 @@ impl App {
             media: Store::default(),
             custom_emoji: HashMap::new(),
             custom_emoji_asked: HashSet::new(),
+            post_authors: HashMap::new(),
             clock: Instant::now(),
             now: Instant::now(),
             animating: false,
@@ -1666,6 +1671,26 @@ impl App {
             Sender::Chat(id) => self.chats.get(&id).map(|c| c.title.as_str()),
         };
         name.unwrap_or("…")
+    }
+
+    /// Which admin wrote a message sent as the chat itself, if known.
+    pub fn post_author<'a>(&'a self, m: &'a Msg) -> Option<&'a str> {
+        if !m.signature.is_empty() {
+            return Some(&m.signature);
+        }
+        let user = (*self.post_authors.get(&(m.chat_id, m.id))?)?;
+        self.users.get(&user).map(|u| u.name.as_str())
+    }
+
+    /// An unsigned post of a channel you run, whose author was not asked for yet.
+    fn wants_author(&self, m: &Msg) -> bool {
+        m.signature.is_empty()
+            && m.sender == Sender::Chat(m.chat_id)
+            && !(m.sending || m.scheduled || m.deleted)
+            && self.chats.get(&m.chat_id).is_some_and(|c| {
+                c.kind == ChatKind::Channel && self.membership(c) == Some(Membership::Poster)
+            })
+            && !self.post_authors.contains_key(&(m.chat_id, m.id))
     }
 
     pub fn sender_avatar(&self, sender: Sender) -> Option<i32> {
@@ -2828,6 +2853,13 @@ impl App {
                     Task::none()
                 }
             },
+            Message::PostAuthor { chat_id, msg_id, result } => {
+                // Not an error to show: the post just stays unsigned.
+                if let Ok(user) = result {
+                    self.post_authors.insert((chat_id, msg_id), Some(user));
+                }
+                Task::none()
+            }
             Message::Reactions { chat_id, msg_id, result } => {
                 match result {
                     _ if self.open.as_ref().is_none_or(|o| o.id != chat_id) => {}
@@ -4599,6 +4631,7 @@ impl App {
             .collect();
 
         let mut emoji_ids = Vec::new();
+        let mut unsigned = Vec::new();
         if self.profile_visible()
             && let Some(id) = self.open.as_ref().and_then(|open| self.chat_user(open.id)).and_then(User::status_emoji)
         {
@@ -4611,6 +4644,9 @@ impl App {
             // And the ones next to the screen, about to scroll onto it.
             let around = shown.start.saturating_sub(1)..(shown.end + 1).min(open.msgs.len());
             for msg in &open.msgs[around] {
+                if self.wants_author(msg) {
+                    unsigned.push((msg.chat_id, msg.id));
+                }
                 if let Some(file) = self.sender_avatar(msg.sender) {
                     wanted.push((file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
                 }
@@ -4680,11 +4716,16 @@ impl App {
             self.custom_emoji_asked.extend(&unknown_emoji);
             Task::perform(tg::custom_emoji(unknown_emoji), Message::CustomEmoji)
         });
+        self.post_authors.extend(unsigned.iter().map(|&post| (post, None)));
+        let authors = unsigned.into_iter().map(|(chat_id, msg_id)| {
+            Task::perform(tg::post_author(chat_id, msg_id), move |result| Message::PostAuthor { chat_id, msg_id, result })
+        });
         Task::batch(
             wanted
                 .into_iter()
                 .filter_map(|(file, kind, size, priority)| self.download(file, kind, size, priority))
-                .chain(lookup),
+                .chain(lookup)
+                .chain(authors),
         )
     }
 
@@ -8866,6 +8907,7 @@ mod tests {
             versions: Vec::new(),
             bot_buttons: Vec::new(),
             poll: None,
+            signature: String::new(),
         }
     }
 

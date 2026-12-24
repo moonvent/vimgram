@@ -272,6 +272,9 @@ Mouse: click folders, chats, messages and media; the wheel moves the cursor.
 
 A message taller than the window scrolls with `j`/`k` before the cursor moves on.
 
+In channels you run, the name of the admin who wrote a post stands after its time, even when
+the channel does not sign posts (only its admins see it then).
+
 ## Archive, notifications, tray
 
 Every message the client sees is kept whole in `~/.local/share/vimgram/archive.sqlite`,

@@ -1374,6 +1374,13 @@ pub async fn load_chat(chat_id: i64) -> Res<i64> {
     functions::get_chat(chat_id, client()).await.map(|_| chat_id).map_err(err)
 }
 
+/// The admin who wrote a channel post, signed or not: their user id. Only
+/// the channel's admins are told.
+pub async fn post_author(chat_id: i64, message_id: i64) -> Res<i64> {
+    let enums::User::User(user) = functions::get_message_author(chat_id, message_id, client()).await.map_err(err)?;
+    Ok(user.id)
+}
+
 /// The private chat with a user, created if needed.
 pub async fn private_chat(user_id: i64) -> Res<i64> {
     let enums::Chat::Chat(chat) = functions::create_private_chat(user_id, false, client()).await.map_err(err)?;
@@ -2079,6 +2086,10 @@ pub struct Msg {
     /// The poll or quiz the message carries.
     #[serde(default)]
     pub poll: Option<Poll>,
+    /// Who wrote a post sent as the channel (or an anonymous admin's title),
+    /// when Telegram signs it; often empty.
+    #[serde(default)]
+    pub signature: String,
     /// Live actions on this message. Archived messages have no active buttons.
     #[serde(skip)]
     pub bot_buttons: BotButtons,
@@ -2551,6 +2562,7 @@ impl From<types::Message> for Msg {
             text,
             versions: Vec::new(),
             poll: poll(&m.content),
+            signature: m.author_signature,
         }
     }
 }
@@ -2606,6 +2618,7 @@ impl From<Record> for Msg {
             versions: Vec::new(),
             bot_buttons: Vec::new(),
             poll: None,
+            signature: String::new(),
         }
     }
 }

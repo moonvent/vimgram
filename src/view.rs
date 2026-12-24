@@ -2583,6 +2583,9 @@ fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_a
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    if let Some(author) = app.post_author(m) {
+        header = header.push(text(author).size(12).style(muted_text).wrapping(Wrapping::None));
+    }
     if m.edited {
         // Since when it says what it says, while its history is shown.
         let label = match m.versions.last() {
@@ -4143,6 +4146,7 @@ mod tests {
             versions: Vec::new(),
             bot_buttons: Vec::new(),
             poll: None,
+            signature: String::new(),
         }
     }
 

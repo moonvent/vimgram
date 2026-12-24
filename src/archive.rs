@@ -473,6 +473,7 @@ mod tests {
             versions: Vec::new(),
             bot_buttons: Vec::new(),
             poll: None,
+            signature: String::new(),
         }
     }
 
