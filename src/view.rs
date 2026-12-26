@@ -25,9 +25,11 @@ use crate::tg::{self, ChatKind, FileRef, Media, Membership, Msg, Presence, Previ
 use crate::vim::{Input, Mode};
 
 pub mod codes;
+mod names;
 mod settings;
 mod shared;
 use codes::{code_label, cornered, covered, key_label, over};
+use names::sender_color;
 pub use settings::settings_fit;
 pub use shared::{shared_grid, shared_thumb};
 
@@ -1282,15 +1284,6 @@ fn message_style(t: &Theme, selected: bool, visual: bool) -> container::Style {
     style
 }
 
-fn sender_color(t: &Theme, sender: Sender) -> Color {
-    let p = t.palette();
-    let colors = [p.primary, p.success, p.warning, p.danger];
-    let id = match sender {
-        Sender::User(id) | Sender::Chat(id) => id,
-    };
-    colors[id.unsigned_abs() as usize % colors.len()]
-}
-
 /// A voice message from another chat keeps playing: what it is, its
 /// progress, and a way back to it (click or `gv`).
 fn player_bar(app: &App) -> Option<Element<'_, Message>> {
@@ -2514,9 +2507,9 @@ fn reply_quote<'a>(app: &'a App, msg_id: i64, reply_to: i64) -> Element<'a, Mess
     let label: Element<_> = match quoted {
         Some(q) => {
             let summary: String = q.summary().lines().next().unwrap_or("").chars().take(80).collect();
-            let sender = q.sender;
+            let (sender, me) = (q.sender, app.me);
             let name = line(&format!("↪ {}:", app.sender_name(sender)))
-                .style(move |t: &Theme| text::Style { color: Some(sender_color(t, sender)) });
+                .style(move |t: &Theme| text::Style { color: Some(sender_color(t, sender, me)) });
             row![
                 mouse_area(name).on_press(Message::ShowReplyAuthor { msg_id, reply_to }).interaction(Interaction::Pointer),
                 line(&summary),
@@ -2637,12 +2630,12 @@ fn message_keys<'a>(app: &App, m: &Msg) -> text::Rich<'a, (), Message> {
 }
 
 fn message_view<'a>(app: &'a App, m: &'a Msg, selected: bool, width: f32, show_avatar: bool) -> Element<'a, Message> {
-    let sender = m.sender;
+    let (sender, me) = (m.sender, app.me);
     let mut header = row![
         mouse_area(
             text(app.sender_name(sender))
                 .size(13)
-                .style(move |t: &Theme| text::Style { color: Some(sender_color(t, sender)) }),
+                .style(move |t: &Theme| text::Style { color: Some(sender_color(t, sender, me)) }),
         )
         .on_press(Message::ShowAuthor(m.id))
         .interaction(Interaction::Pointer),

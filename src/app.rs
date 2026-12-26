@@ -1336,7 +1336,7 @@ pub struct App {
     /// A `SaveDraft` is on its way.
     draft_due: bool,
     /// Your own user id, 0 until known.
-    me: i64,
+    pub me: i64,
     /// The Media tab of the sidebar.
     pub shared: Option<SharedPanel>,
     shared_request: u64,
