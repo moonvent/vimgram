@@ -73,6 +73,8 @@ impl App {
             return shown;
         }
         self.profile_row = None;
+        // The media are the chat's, so its profile is beside them.
+        self.person = None;
         self.mode = Mode::Normal;
         let kind = self.shared.as_ref().map_or(SharedKind::Media, |panel| panel.kind);
         if self.shared.is_none() {

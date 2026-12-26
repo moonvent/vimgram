@@ -1506,7 +1506,7 @@ impl App {
                 }
                 self.info(words);
                 // Loaded anew by `sync_profile`.
-                if self.open.as_ref().is_some_and(|open| self.is_me(open.id)) {
+                if self.profile_is_own() {
                     self.profile = None;
                 }
                 return self.load_settings();

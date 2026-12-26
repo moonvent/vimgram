@@ -195,6 +195,10 @@ pub enum Action {
     /// Emoji panel (`ge`).
     Emoji,
     Profile,
+    /// The profile of who wrote the message (`gI`), or what it replies to
+    /// or forwards (`gr`).
+    Author,
+    SourceAuthor,
     /// Photos, files, links… of the chat (`gm`).
     Shared,
     /// Profile, folders, security… (`g,`).
@@ -265,6 +269,8 @@ impl Pending {
             (Some('g'), NKey::Char('B')) => Some(Action::BotButton(count - 1)),
             (Some('g'), NKey::Char('e')) => Some(Action::Emoji),
             (Some('g'), NKey::Char('i')) => Some(Action::Profile),
+            (Some('g'), NKey::Char('I')) => Some(Action::Author),
+            (Some('g'), NKey::Char('r')) => Some(Action::SourceAuthor),
             (Some('g'), NKey::Char('m')) => Some(Action::Shared),
             (Some('g'), NKey::Char(',')) => Some(Action::Settings),
             (Some('g'), NKey::Char('A')) => Some(Action::App),
@@ -1212,6 +1218,7 @@ mod tests {
         assert_eq!(feed("gagpgP"), vec![Action::Attach, Action::Pinned, Action::PinnedList]);
         assert_eq!(feed("ge"), vec![Action::Emoji]);
         assert_eq!(feed("gi"), vec![Action::Profile]);
+        assert_eq!(feed("gIgrr"), vec![Action::Author, Action::SourceAuthor, Action::Reply]);
         assert_eq!(feed("go2gO"), vec![
             Action::Document { index: 0, action: crate::document::Action::Open },
             Action::Document { index: 1, action: crate::document::Action::Reveal },

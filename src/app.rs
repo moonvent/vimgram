@@ -29,6 +29,7 @@ use crate::voice::Recorder;
 mod account;
 mod apps;
 mod hints;
+mod person;
 mod pin;
 pub mod settings;
 mod shared;
@@ -90,7 +91,7 @@ pub const PINNED_TAG: &str = "📌";
 
 const HELP: &str = "j/k move  gg/G top/bottom  ^d/^u half page  h/l ^h/^l panes  J/K gt/gT Alt-N folders  \
                     Enter open/play  go open file  gO show in folder  gu/gk unread private chat/channel  u mark unread/read  i/I/a/A insert  Esc then vim keys in the text  q record  r reply  R react  cc/e edit  f forward  v mark  V visual  dd delete  \
-                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  gm/:media photos, files, links (there: Enter open, gf in chat)  gA/:app Mini App  :stars  :paid  :me  Alt-e focus emoji  Alt-i show profile  Alt-o media  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  gS stop it  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
+                    yy/Y copy  gy copy part  gh edit history  p/P paste  ge emoji  gi profile  gI author's profile  gr profile of who is replied to or forwarded  gm/:media photos, files, links (there: Enter open, gf in chat)  gA/:app Mini App  :stars  :paid  :me  Alt-e focus emoji  Alt-i show profile  Alt-o media  Alt-t time of what plays  Alt-p pause  Alt-h/l ±1s  :sidebar on/off  gv back to playing voice  gS stop it  Space play/pause  [ ] speed  = 1x  { } volume  H/L seek  t/T play from a time in the message  m mute  U leave/join  gc comments  \
                     gC/:call voice call  Alt-a/:answer answer  Alt-x/:hangup hang up  Alt-m/:mic microphone  \
                     / search chats, Telegram or messages  :posts public posts  n/N next/prev match or pinned  ga attach  gp pinned  gP all pinned  S/:pin pin or unpin  g,/:settings profile, folders, security, devices, Premium, Stars  gf original/reply  [N]gx link  ; then letters on a button (Alt-; while writing) press it  [N]gB bot button  gs/:start  g//:bot commands  gK/:keyboard  :inline @bot query  gn/gq next/close inline results  ^o/^i back/forward between chats  \
                     Alt-Enter silent  :later 21:00  :silent  :poll [-m] [-p] Q | A | B  :quiz Q | *Right | B | ? why  :vote 2 (:vote retracts)  :stoppoll  :voters  :attach  :export  :date 01.05.2024  \
@@ -321,6 +322,11 @@ pub enum Message {
     /// Sidebar: focus emoji, show the profile, or pick an emoji.
     ShowEmoji,
     ShowProfile,
+    /// The profile of who wrote the message, or the one it replies to.
+    ShowAuthor(i64),
+    ShowReplyAuthor { msg_id: i64, reply_to: i64 },
+    ReplyAuthor { from: (i64, i64), result: Result<Sender, String> },
+    OpenPersonChat,
     SupergroupMemberCount(i64, Option<i32>),
     SelectProfileRow(ProfileRow),
     OpenProfilePhotos,
@@ -1084,7 +1090,8 @@ pub struct StickerSuggestions {
 }
 
 pub struct ChatProfile {
-    chat_id: i64,
+    /// The open chat, and whose profile it is.
+    of: (i64, Sender),
     request: u64,
     pub details: Option<Result<tg::ProfileDetails, String>>,
     pub history: Option<(Option<i32>, Option<i32>)>,
@@ -1093,6 +1100,8 @@ pub struct ChatProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileRow {
     Photo,
+    /// "Open chat", for someone other than the open chat.
+    Chat,
     Field(&'static str),
 }
 
@@ -1309,6 +1318,8 @@ pub struct App {
     sidebar_enabled: bool,
     profile_open: bool,
     pub profile: Option<ChatProfile>,
+    /// Whose profile is shown instead of the open chat's.
+    pub person: Option<Sender>,
     profile_request: u64,
     pub profile_row: Option<ProfileRow>,
     pub profile_gallery: Option<ProfileGallery>,
@@ -1539,6 +1550,7 @@ impl App {
             sidebar_enabled: config::load_sidebar(),
             profile_open: false,
             profile: None,
+            person: None,
             profile_request: 0,
             profile_row: None,
             profile_gallery: None,
@@ -1739,10 +1751,7 @@ impl App {
         self.chat_user(chat_id).map(|user| user.presence)
     }
 
-    pub fn last_online_observation(&self, chat_id: i64) -> Option<i64> {
-        let ChatKind::Private(user_id) = self.chats.get(&chat_id)?.kind else {
-            return None;
-        };
+    pub fn last_online_observation(&self, user_id: i64) -> Option<i64> {
         self.recent_online.last.get(&user_id).copied()
     }
 
@@ -2820,6 +2829,16 @@ impl App {
             }
             Message::ShowEmoji => self.act(Action::Emoji),
             Message::ShowProfile => self.act(Action::Profile),
+            Message::ShowAuthor(msg_id) => {
+                self.select_message(msg_id);
+                self.show_author()
+            }
+            Message::ShowReplyAuthor { msg_id, reply_to } => {
+                self.select_message(msg_id);
+                self.show_reply_author(msg_id, reply_to)
+            }
+            Message::ReplyAuthor { from, result } => self.on_reply_author(from, result),
+            Message::OpenPersonChat => self.open_person_chat(),
             Message::ShowShared => self.act(Action::Shared),
             Message::SharedKind(kind) => self.set_shared_kind(kind),
             Message::ClickShared(index) => self.click_shared(index),
@@ -3188,7 +3207,7 @@ impl App {
                     self.open_chat_at(chat_id, msg_id)
                 }
                 Err(e) => {
-                    self.error(format!("Can't open the original: {e}"));
+                    self.error(format!("Can't open the chat: {e}"));
                     Task::none()
                 }
             },
@@ -4695,9 +4714,14 @@ impl App {
         let mut emoji_ids = Vec::new();
         let mut unsigned = Vec::new();
         if self.profile_visible()
-            && let Some(id) = self.open.as_ref().and_then(|open| self.chat_user(open.id)).and_then(User::status_emoji)
+            && let Some(id) = self.profile_user().and_then(User::status_emoji)
         {
             emoji_ids.push(id);
+        }
+        if self.profile_visible()
+            && let Some(file) = self.person.and_then(|who| self.sender_avatar(who))
+        {
+            wanted.push((file, Kind::Image, Size::ZERO, media::PRIORITY_AVATAR));
         }
         if let Some(open) = &self.open
             && let Some(shown) = self.on_screen()
@@ -4870,6 +4894,7 @@ impl App {
         self.sticker_suggestions = None;
         self.draft_chat = open.thread.is_none().then_some(id);
         self.open = Some(open);
+        self.person = None;
         self.profile_row = None;
         self.profile_gallery = None;
         self.end_selection();
@@ -6119,6 +6144,8 @@ impl App {
                 self.status = None;
             }
             Some(NKey::Char('o')) => return self.open_profile_photos(),
+            Some(NKey::Char('i')) if self.person.is_some() => return self.open_person_chat(),
+            Some(NKey::Enter) if self.profile_row == Some(ProfileRow::Chat) => return self.open_person_chat(),
             Some(key @ (NKey::Char('c') | NKey::Enter))
                 if let Some(row) = self.profile_row
                     && (key == NKey::Char('c') || row != ProfileRow::Photo)
@@ -6136,10 +6163,7 @@ impl App {
                 }
             }
             Some(key @ (NKey::Char('j' | 'k') | NKey::Down | NKey::Up)) => {
-                let mut rows = vec![ProfileRow::Photo];
-                rows.extend(view::profile_fields(self).into_iter().filter_map(|(label, value)| {
-                    value.is_ok().then_some(ProfileRow::Field(label))
-                }));
+                let rows = self.profile_cursor_rows();
                 let index = rows.iter().position(|row| Some(*row) == self.profile_row).unwrap_or(0);
                 let next = if matches!(key, NKey::Char('j') | NKey::Down) {
                     (index + 1).min(rows.len() - 1)
@@ -6156,19 +6180,21 @@ impl App {
     }
 
     fn open_profile_photos(&mut self) -> Task<Message> {
-        let Some(chat) = self.open.as_ref().and_then(|open| self.chats.get(&open.id)).filter(|_| self.profile_visible()) else {
+        let Some(who) = self.profile_subject().filter(|_| self.profile_visible()) else {
             return Task::none();
         };
-        let cursor = match tg::ProfileTarget::from(&chat.source) {
-            tg::ProfileTarget::User(id) => tg::ProfilePhotoCursor::User { id, offset: 0 },
-            _ => tg::ProfilePhotoCursor::Chat { id: chat.id, from_message: 0 },
+        // The chat with a person, if there is one, has their id.
+        let (cursor, chat) = match who {
+            Sender::User(id) => (tg::ProfilePhotoCursor::User { id, offset: 0 }, id),
+            Sender::Chat(id) => (tg::ProfilePhotoCursor::Chat { id, from_message: 0 }, id),
         };
+        let known = self.chats.get(&chat).and_then(|chat| chat.photo);
         self.profile_request = self.profile_request.wrapping_add(1);
         self.profile_row = Some(ProfileRow::Photo);
         self.status = None;
         self.profile_gallery = Some(ProfileGallery {
             request: self.profile_request,
-            photos: chat.photo.into_iter().collect(),
+            photos: known.into_iter().collect(),
             index: 0,
             loading: false,
             error: false,
@@ -6255,26 +6281,40 @@ impl App {
     fn sync_profile(&mut self) -> Task<Message> {
         let Some(open) = self.open.as_ref().filter(|_| self.profile_open && self.auth == Auth::Ready) else {
             self.profile = None;
+            self.person = None;
             self.profile_row = None;
             self.profile_gallery = None;
             return Task::none();
         };
         let chat_id = open.id;
-        if self.profile.as_ref().is_some_and(|profile| profile.chat_id == chat_id) {
+        let Some(who) = self.profile_subject() else {
+            return Task::none();
+        };
+        if self.profile.as_ref().is_some_and(|profile| profile.of == (chat_id, who)) {
             return Task::none();
         }
         self.profile = None;
-        let Some(chat) = self.chats.get(&chat_id) else {
-            return Task::none();
+        let target = match who {
+            Sender::User(id) => tg::ProfileTarget::User(id),
+            Sender::Chat(id) => match self.chats.get(&id) {
+                Some(chat) => tg::ProfileTarget::from(&chat.source),
+                None => return Task::none(),
+            },
         };
-        let target = tg::ProfileTarget::from(&chat.source);
         self.profile_request = self.profile_request.wrapping_add(1);
         let request = self.profile_request;
-        self.profile = Some(ChatProfile { chat_id, request, details: None, history: None });
+        self.profile = Some(ChatProfile { of: (chat_id, who), request, details: None, history: None });
         let known_count = open.total.filter(|_| open.thread.is_none() && open.tag.is_none());
-        Task::batch([
+        let details = Task::batch([
             Task::perform(tg::profile(target), move |result| Message::ProfileDetails { request, result }),
-            if self.is_me(chat_id) { self.load_stars(false) } else { Task::none() },
+            if self.profile_is_own() { self.load_stars(false) } else { Task::none() },
+        ]);
+        // How much was written is told of the open chat only.
+        if self.person.is_some() {
+            return details;
+        }
+        Task::batch([
+            details,
             Task::perform(
                 async move {
                     let (count, first) = futures::join!(
@@ -7568,8 +7608,11 @@ impl App {
             Action::Document { index, action } => self.document_action(index, action),
             Action::Profile => {
                 self.shared = None;
+                self.person = None;
                 self.show_profile()
             }
+            Action::Author => self.show_author(),
+            Action::SourceAuthor => self.show_source_author(),
             Action::Shared => self.show_shared(),
             Action::Settings => self.open_settings(settings::Tab::Profile),
             Action::Pin => self.ask_pin(),

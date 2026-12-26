@@ -7,10 +7,6 @@ use crate::tg::account::{self, NAME_MAX};
 const EDITABLE: [(&str, &str); 3] = [("First name", "firstname"), ("Last name", "lastname"), ("About", "bio")];
 
 impl App {
-    pub fn is_me(&self, chat_id: i64) -> bool {
-        self.me != 0 && self.chats.get(&chat_id).is_some_and(|chat| chat.kind == ChatKind::Private(self.me))
-    }
-
     fn own_name(&self) -> (String, String) {
         self.users.get(&self.me).map(|user| (user.first_name.clone(), user.last_name.clone())).unwrap_or_default()
     }
@@ -30,6 +26,7 @@ impl App {
                 let opened = self.open_chat_at(chat_id, None);
                 self.mode = Mode::Normal;
                 self.shared = None;
+                self.person = None;
                 Task::batch([opened, self.show_profile()])
             }
             Err(e) => {
@@ -40,9 +37,10 @@ impl App {
     }
 
     pub fn own_row_editable(&self, row: ProfileRow) -> bool {
-        self.open.as_ref().is_some_and(|open| self.is_me(open.id))
+        self.profile_is_own()
             && match row {
                 ProfileRow::Photo => true,
+                ProfileRow::Chat => false,
                 ProfileRow::Field(label) => EDITABLE.iter().any(|(name, _)| *name == label),
             }
     }
@@ -54,6 +52,7 @@ impl App {
         }
         let label = match row {
             ProfileRow::Photo => return Some(self.pick_avatar()),
+            ProfileRow::Chat => return None,
             ProfileRow::Field(label) => label,
         };
         let (_, command) = EDITABLE.iter().find(|(name, _)| *name == label)?;
@@ -132,7 +131,7 @@ impl App {
             Ok(()) => {
                 self.info(format!("{what} changed"));
                 // Loaded anew by `sync_profile`.
-                if self.open.as_ref().is_some_and(|open| self.is_me(open.id)) {
+                if self.profile_is_own() {
                     self.profile = None;
                 }
                 return self.load_settings();

@@ -1406,6 +1406,11 @@ pub async fn post_author(chat_id: i64, message_id: i64) -> Res<i64> {
     Ok(user.id)
 }
 
+pub async fn message_sender(chat_id: i64, msg_id: i64) -> Res<Sender> {
+    let enums::Message::Message(message) = functions::get_message(chat_id, msg_id, client()).await.map_err(err)?;
+    Ok(Sender::from(&message.sender_id))
+}
+
 /// The private chat with a user, created if needed.
 pub async fn private_chat(user_id: i64) -> Res<i64> {
     let enums::Chat::Chat(chat) = functions::create_private_chat(user_id, false, client()).await.map_err(err)?;
